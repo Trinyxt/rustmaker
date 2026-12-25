@@ -444,7 +444,7 @@ pub fn render_iso_switch(travel_mm: f32, actuated: bool) -> impl IntoElement {
     .size_full()
 }
 
-/// Crisp vector brand mark: hexagonal switch housing with an MX `+` stem.
+/// Minimal vector brand mark: sculpted cobalt keycap with a crisp actuation pulse mark.
 pub fn render_logo_mark() -> impl IntoElement {
     canvas(
         move |_, _, _| {},
@@ -456,82 +456,48 @@ pub fn render_logo_mark() -> impl IntoElement {
             let s = w.min(h) / 128.0;
             let p = |x: f32, y: f32| point(px(ox + x * s), px(oy + y * s));
 
-            // Outer hexagon frame
-            let mut hex = PathBuilder::fill();
-            hex.move_to(p(22.0, 38.0));
-            hex.line_to(p(64.0, 14.0));
-            hex.line_to(p(106.0, 38.0));
-            hex.line_to(p(106.0, 90.0));
-            hex.line_to(p(64.0, 114.0));
-            hex.line_to(p(22.0, 90.0));
-            hex.close();
-            if let Ok(path) = hex.build() {
-                window.paint_path(path, rgb(0x151B27));
-            }
-            let mut hex_s = PathBuilder::stroke(px((4.5 * s).max(1.2)));
-            hex_s.move_to(p(22.0, 38.0));
-            hex_s.line_to(p(64.0, 14.0));
-            hex_s.line_to(p(106.0, 38.0));
-            hex_s.line_to(p(106.0, 90.0));
-            hex_s.line_to(p(64.0, 114.0));
-            hex_s.line_to(p(22.0, 90.0));
-            hex_s.close();
-            if let Ok(path) = hex_s.build() {
-                window.paint_path(path, rgb(0x38BDF8));
+            let fill_round = |x: f32, y: f32, rw: f32, rh: f32, r: f32, color: u32, win: &mut Window| {
+                let mut pb = PathBuilder::fill();
+                pb.move_to(p(x + r, y));
+                pb.line_to(p(x + rw - r, y));
+                pb.line_to(p(x + rw, y + r));
+                pb.line_to(p(x + rw, y + rh - r));
+                pb.line_to(p(x + rw - r, y + rh));
+                pb.line_to(p(x + r, y + rh));
+                pb.line_to(p(x, y + rh - r));
+                pb.line_to(p(x, y + r));
+                pb.close();
+                if let Ok(path) = pb.build() {
+                    win.paint_path(path, rgb(color));
+                }
+            };
+
+            // Keycap skirt (deep blue base) + top face (cobalt blue)
+            fill_round(14.0, 26.0, 100.0, 86.0, 18.0, 0x1D4ED8, window);
+            fill_round(14.0, 16.0, 100.0, 78.0, 16.0, 0x3B82F6, window);
+
+            // Subtle bright top lip highlight
+            let mut lip = PathBuilder::fill();
+            lip.move_to(p(32.0, 22.0));
+            lip.line_to(p(96.0, 22.0));
+            lip.line_to(p(96.0, 27.0));
+            lip.line_to(p(32.0, 27.0));
+            lip.close();
+            if let Ok(path) = lip.build() {
+                window.paint_path(path, rgb(0x93C5FD));
             }
 
-            // Inner mint-teal collar
-            let mut inner = PathBuilder::fill();
-            inner.move_to(p(36.0, 46.0));
-            inner.line_to(p(64.0, 30.0));
-            inner.line_to(p(92.0, 46.0));
-            inner.line_to(p(92.0, 78.0));
-            inner.line_to(p(64.0, 94.0));
-            inner.line_to(p(36.0, 78.0));
-            inner.close();
-            if let Ok(path) = inner.build() {
-                window.paint_path(path, rgb(0x0F2A3A));
-            }
-            let mut inner_s = PathBuilder::stroke(px((3.0 * s).max(1.0)));
-            inner_s.move_to(p(36.0, 46.0));
-            inner_s.line_to(p(64.0, 30.0));
-            inner_s.line_to(p(92.0, 46.0));
-            inner_s.line_to(p(92.0, 78.0));
-            inner_s.line_to(p(64.0, 94.0));
-            inner_s.line_to(p(36.0, 78.0));
-            inner_s.close();
-            if let Ok(path) = inner_s.build() {
-                window.paint_path(path, rgb(0x5AD4C0));
-            }
-
-            // Crisp MX `+` stem
-            let mut cross = PathBuilder::fill();
-            cross.move_to(p(56.0, 41.0));
-            cross.line_to(p(72.0, 41.0));
-            cross.line_to(p(72.0, 56.0));
-            cross.line_to(p(87.0, 56.0));
-            cross.line_to(p(87.0, 72.0));
-            cross.line_to(p(72.0, 72.0));
-            cross.line_to(p(72.0, 87.0));
-            cross.line_to(p(56.0, 87.0));
-            cross.line_to(p(56.0, 72.0));
-            cross.line_to(p(41.0, 72.0));
-            cross.line_to(p(41.0, 56.0));
-            cross.line_to(p(56.0, 56.0));
-            cross.close();
-            if let Ok(path) = cross.build() {
-                window.paint_path(path, rgb(0xF2F5FA));
-            }
-
-            // Center sky-blue dot (small square/diamond for sharp rendering)
-            let mut dot = PathBuilder::fill();
-            dot.move_to(p(64.0, 58.0));
-            dot.line_to(p(70.0, 64.0));
-            dot.line_to(p(64.0, 70.0));
-            dot.line_to(p(58.0, 64.0));
-            dot.close();
-            if let Ok(path) = dot.build() {
-                window.paint_path(path, rgb(0x38BDF8));
+            // Crisp white magnetic actuation pulse line
+            let mut pulse = PathBuilder::stroke(px((9.5 * s).max(1.8)));
+            pulse.move_to(p(32.0, 56.0));
+            pulse.line_to(p(47.0, 56.0));
+            pulse.line_to(p(56.0, 38.0));
+            pulse.line_to(p(69.0, 74.0));
+            pulse.line_to(p(79.0, 48.0));
+            pulse.line_to(p(86.0, 56.0));
+            pulse.line_to(p(96.0, 56.0));
+            if let Ok(path) = pulse.build() {
+                window.paint_path(path, rgb(0xF8FAFC));
             }
         },
     )
