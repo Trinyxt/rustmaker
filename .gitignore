@@ -1,0 +1,25 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local user presets, AI keys & backups
+*.rmpreset
+ai.conf
+
+# Packet captures & debug logs
+*.pcap
+*.pcapng
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
