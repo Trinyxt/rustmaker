@@ -40,7 +40,7 @@ A fast, lightweight, config-only Rust + [GPUI](https://gpui.rs) desktop studio a
 `rustmaker` strictly allowlists fixed-size configuration opcodes in `src/protocol.rs`. It contains **zero** firmware update, bootloader, factory reset, memory peek/poke, or unbounded chunked write (`SET_KEYMATRIX` / `SET_MACRO` / `SET_FN`) commands.
 
 - Sensor reads (`GET_MULTI_MAGNETISM 0xE5`) and live key-depth monitoring (`0x1B`) are active.
-- Per-key actuation/RT edits stay staged in the visual editor until `0x65` write packet offsets are verified.
+- Per-key actuation/RT writes (`SET_MULTI_MAGNETISM 0x65`) and Snap Key (SOCD) pair binding (`0x65/0x07` + `0x65/0x09`) are verified live on HE75 V2 (wired and 2.4 GHz).
 
 ## Build & run
 
