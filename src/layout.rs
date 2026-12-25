@@ -55,8 +55,15 @@ impl KeyState {
 
 pub fn layout_rows(model: DeviceModel) -> Vec<Vec<KeyDef>> {
     let raw: &[&[(&str, f32)]] = match model {
-        DeviceModel::He68Lite | DeviceModel::He65 | DeviceModel::AttackSharkX68He => HE68_LITE_ROWS,
-        DeviceModel::MonsGeekFun60 | DeviceModel::AttackSharkX60He => HE60_ROWS,
+        DeviceModel::He68Lite
+        | DeviceModel::He65
+        | DeviceModel::AttackSharkX68He
+        | DeviceModel::AulaF65
+        | DeviceModel::AulaHero68He
+        | DeviceModel::AulaWin68He => HE68_LITE_ROWS,
+        DeviceModel::MonsGeekFun60 | DeviceModel::AttackSharkX60He | DeviceModel::AulaWin60He => {
+            HE60_ROWS
+        }
         _ => HE75_V2_ROWS,
     };
 

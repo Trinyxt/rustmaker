@@ -61,6 +61,15 @@ pub enum DeviceModel {
     AttackSharkX60He,
     AjazzAk820,
     YunziiRt,
+    // Epomaker x AULA (unverified RongYuan 0x3151 auto-detection)
+    AulaF75,
+    AulaF65,
+    AulaF87,
+    AulaF99,
+    AulaF108,
+    AulaHero68He,
+    AulaWin60He,
+    AulaWin68He,
     GenericRongYuan,
 }
 
@@ -82,6 +91,14 @@ impl DeviceModel {
             DeviceModel::AttackSharkX60He => "X60 HE (unverified)",
             DeviceModel::AjazzAk820 => "AK820 (unverified)",
             DeviceModel::YunziiRt => "Yunzii RT (unverified)",
+            DeviceModel::AulaF75 => "AULA F75 (unverified)",
+            DeviceModel::AulaF65 => "AULA F65 (unverified)",
+            DeviceModel::AulaF87 => "AULA F87 (unverified)",
+            DeviceModel::AulaF99 => "AULA F99 (unverified)",
+            DeviceModel::AulaF108 => "AULA F108 (unverified)",
+            DeviceModel::AulaHero68He => "AULA HERO68 HE (unverified)",
+            DeviceModel::AulaWin60He => "AULA WIN60 HE (unverified)",
+            DeviceModel::AulaWin68He => "AULA WIN68 HE (unverified)",
             DeviceModel::GenericRongYuan => "RongYuan HE",
         }
     }
@@ -142,6 +159,30 @@ pub fn classify_rongyuan_device(vid: u16, pid: u16, product: &str) -> (Connectio
     }
     if lower.contains("rt80") || lower.contains("rt68") || lower.contains("rt75") {
         return (ConnectionKind::Wired, DeviceModel::YunziiRt);
+    }
+    if lower.contains("hero68") || lower.contains("hero 68") {
+        return (ConnectionKind::Wired, DeviceModel::AulaHero68He);
+    }
+    if lower.contains("win60") || lower.contains("win 60") {
+        return (ConnectionKind::Wired, DeviceModel::AulaWin60He);
+    }
+    if lower.contains("win68") || lower.contains("win 68") {
+        return (ConnectionKind::Wired, DeviceModel::AulaWin68He);
+    }
+    if lower.contains("f75") {
+        return (ConnectionKind::Wired, DeviceModel::AulaF75);
+    }
+    if lower.contains("f65") {
+        return (ConnectionKind::Wired, DeviceModel::AulaF65);
+    }
+    if lower.contains("f87") {
+        return (ConnectionKind::Wired, DeviceModel::AulaF87);
+    }
+    if lower.contains("f99") {
+        return (ConnectionKind::Wired, DeviceModel::AulaF99);
+    }
+    if lower.contains("f108") {
+        return (ConnectionKind::Wired, DeviceModel::AulaF108);
     }
     (ConnectionKind::Wired, DeviceModel::GenericRongYuan)
 }
@@ -1072,6 +1113,22 @@ mod tests {
         assert_eq!(
             classify_rongyuan_device(0x3151, 0x5023, "Epomaker HE80"),
             (ConnectionKind::Wired, DeviceModel::He80)
+        );
+        assert_eq!(
+            classify_rongyuan_device(0x3151, 0x5030, "EPOMAKER x AULA F75"),
+            (ConnectionKind::Wired, DeviceModel::AulaF75)
+        );
+        assert_eq!(
+            classify_rongyuan_device(0x3151, 0x5031, "AULA F65 Pro"),
+            (ConnectionKind::Wired, DeviceModel::AulaF65)
+        );
+        assert_eq!(
+            classify_rongyuan_device(0x3151, 0x5032, "AULA HERO68 HE"),
+            (ConnectionKind::Wired, DeviceModel::AulaHero68He)
+        );
+        assert_eq!(
+            classify_rongyuan_device(0x3151, 0x5033, "AULA WIN60 HE"),
+            (ConnectionKind::Wired, DeviceModel::AulaWin60He)
         );
     }
 }

@@ -13,6 +13,8 @@ A fast, lightweight, config-only Rust + [GPUI](https://gpui.rs) desktop studio a
 | **Epomaker HE75 V2** | Wired USB | `3151:5054` | Tested live |
 | **Epomaker HE75 V2** | 2.4 GHz dongle | `3151:5038` | Tested live (with battery readout) |
 | **Epomaker HE75 / HE68 Lite / HE65 / HE80** | Wired USB | `3151:*` | Auto-detected (unverified) |
+| **Epomaker × AULA F75 / F65 / F87 / F99 / F108** | Wired USB | `3151:*` | Auto-detected (unverified) |
+| **AULA HERO68 HE / WIN60 HE / WIN68 HE** | Wired USB | `3151:*` | Auto-detected (unverified) |
 | **MonsGeek FUN60 / M1 HE / M3 HE / MG75** | Wired USB | `3151:*` | Auto-detected (unverified) |
 | **Akko MOD007 HE / TAC75 HE** | Wired USB | `3151:*` | Auto-detected (unverified) |
 | **Attack Shark X68 HE / X60 HE** | Wired USB | `3151:*` | Auto-detected (unverified) |
