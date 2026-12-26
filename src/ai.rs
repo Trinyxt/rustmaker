@@ -7,10 +7,18 @@
 
 use std::fs;
 use std::io::Write;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub const CLAUDE_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 pub const CLAUDE_MODELS_ENDPOINT: &str = "https://api.anthropic.com/v1/models";
@@ -601,11 +609,14 @@ fn curl_get(url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
         cfg.push_str(&format!("header = \"{k}: {escaped}\"\n"));
     }
 
-    let mut child = Command::new("curl.exe")
-        .args(["--silent", "--show-error", "--max-time", "15", "--config", "-"])
+    let mut cmd = Command::new("curl.exe");
+    cmd.args(["--silent", "--show-error", "--max-time", "15", "--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to launch curl.exe: {e}"))?;
 
@@ -647,8 +658,13 @@ pub fn fetch_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
 }
 
 fn curl_post_json(url: &str, headers: &[(&str, &str)], body_json: &str) -> Result<String, String> {
-    // Write body to a temp file so stdin can carry curl config headers safely without leaking API keys.
-    let tmp_path = std::env::temp_dir().join(format!("rustmaker_ai_{}.json", std::process::id()));
+    // Write body to a unique temp file so stdin can carry curl config headers safely without leaking API keys.
+    let seq = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "rustmaker_ai_{}_{}.json",
+        std::process::id(),
+        seq
+    ));
     fs::write(&tmp_path, body_json).map_err(|e| e.to_string())?;
 
     let mut cfg = String::new();
@@ -662,11 +678,14 @@ fn curl_post_json(url: &str, headers: &[(&str, &str)], body_json: &str) -> Resul
     let tmp_str = tmp_path.to_string_lossy().replace('\\', "/");
     cfg.push_str(&format!("data-binary = \"@{tmp_str}\"\n"));
 
-    let mut child = Command::new("curl.exe")
-        .args(["--silent", "--show-error", "--max-time", "30", "--config", "-"])
+    let mut cmd = Command::new("curl.exe");
+    cmd.args(["--silent", "--show-error", "--max-time", "30", "--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to launch curl.exe: {e}"))?;
 

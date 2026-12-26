@@ -121,11 +121,11 @@ fn paint_switch(bounds: Bounds<Pixels>, window: &mut Window, travel_mm: f32, act
         scale,
     };
 
-    let outline = 0x20242B;
-    let stroke_teal = 0x22695E;
-    let stroke_stem = 0x454C57;
+    let outline = 0x1A1A1D;
+    let stroke_top = 0x2A2A30;
+    let stroke_stem = 0x45454C;
 
-    // 1. Subtle ground contact shadow
+    // 1. Subtle neutral ground contact shadow
     fill_poly(
         window,
         &proj,
@@ -135,11 +135,11 @@ fn paint_switch(bounds: Bounds<Pixels>, window: &mut Window, travel_mm: f32, act
             Vec3(0.56, 0.56, -0.02),
             Vec3(-0.56, 0.56, -0.02),
         ],
-        0x0F131C,
+        0x111113,
         None,
     );
 
-    // 2. Bottom housing (matte charcoal tapered frustum: wider at top, narrower at base)
+    // 2. Bottom housing (anodized dark graphite tapered frustum)
     let b0 = 0.50;
     let b1 = 0.64;
     let zb0 = 0.0;
@@ -154,7 +154,7 @@ fn paint_switch(bounds: Bounds<Pixels>, window: &mut Window, travel_mm: f32, act
             Vec3(b1, b1, zb1),
             Vec3(-b1, b1, zb1),
         ],
-        0x52565E,
+        0x36363B,
         Some(outline),
     );
     // Front-right face (+X)
@@ -167,10 +167,10 @@ fn paint_switch(bounds: Bounds<Pixels>, window: &mut Window, travel_mm: f32, act
             Vec3(b1, b1, zb1),
             Vec3(b1, -b1, zb1),
         ],
-        0x363940,
+        0x252529,
         Some(outline),
     );
-    // Bottom housing top rim (mint flange ledge)
+    // Bottom housing top rim (machined copper-amber flange ledge)
     fill_poly(
         window,
         &proj,
@@ -180,11 +180,11 @@ fn paint_switch(bounds: Bounds<Pixels>, window: &mut Window, travel_mm: f32, act
             Vec3(b1, b1, zb1),
             Vec3(-b1, b1, zb1),
         ],
-        0x57CBB8,
-        Some(stroke_teal),
+        if actuated { 0xE5984E } else { 0x5A4430 },
+        Some(outline),
     );
 
-    // 3. Top housing (mint-teal sloped pyramid frustum)
+    // 3. Top housing (smoked translucent graphite sloped pyramid frustum)
     let t0 = 0.59;
     let t1 = 0.36;
     let zt0 = 0.46;
@@ -200,10 +200,10 @@ fn paint_switch(bounds: Bounds<Pixels>, window: &mut Window, travel_mm: f32, act
             Vec3(t1, t1, zt1),
             Vec3(-t1, t1, zt1),
         ],
-        0x66D9C6,
-        Some(stroke_teal),
+        0x48484F,
+        Some(stroke_top),
     );
-    // Recessed LED / latch window on front-left sloped face (matching reference image)
+    // Recessed LED / latch window on front-left sloped face
     let wx0 = -0.26;
     let wx1 = 0.16;
     let wz0 = 0.56;
@@ -212,7 +212,7 @@ fn paint_switch(bounds: Bounds<Pixels>, window: &mut Window, travel_mm: f32, act
     let wy0 = lerp_y(wz0);
     let wy1 = lerp_y(wz1);
     let recess = 0.08;
-    // Recessed pocket back wall
+    // Recessed pocket back wall (glows warm amber when actuated)
     fill_poly(
         window,
         &proj,
@@ -222,8 +222,8 @@ fn paint_switch(bounds: Bounds<Pixels>, window: &mut Window, travel_mm: f32, act
             Vec3(wx1, wy1 - recess, wz1),
             Vec3(wx0, wy1 - recess, wz1),
         ],
-        0x3FA594,
-        Some(stroke_teal),
+        if actuated { 0xE5984E } else { 0x2E2E33 },
+        Some(stroke_top),
     );
     // Recessed pocket inner side wall (left)
     fill_poly(
@@ -235,8 +235,8 @@ fn paint_switch(bounds: Bounds<Pixels>, window: &mut Window, travel_mm: f32, act
             Vec3(wx0, wy1 - recess, wz1),
             Vec3(wx0, wy1, wz1),
         ],
-        0x2D8073,
-        Some(stroke_teal),
+        0x222226,
+        Some(stroke_top),
     );
     // Recessed pocket bottom sill
     fill_poly(
@@ -248,8 +248,8 @@ fn paint_switch(bounds: Bounds<Pixels>, window: &mut Window, travel_mm: f32, act
             Vec3(wx1, wy0 - recess, wz0),
             Vec3(wx0, wy0 - recess, wz0),
         ],
-        0x7CE6D4,
-        Some(stroke_teal),
+        0x5D5D66,
+        Some(stroke_top),
     );
 
     // Front-right sloped face (+X)
@@ -262,10 +262,10 @@ fn paint_switch(bounds: Bounds<Pixels>, window: &mut Window, travel_mm: f32, act
             Vec3(t1, t1, zt1),
             Vec3(t1, -t1, zt1),
         ],
-        0x47B4A2,
-        Some(stroke_teal),
+        0x34343A,
+        Some(stroke_top),
     );
-    // Small side bevel facet on front-right face (like reference MX clip rib)
+    // Small side bevel facet on front-right face
     fill_poly(
         window,
         &proj,
@@ -275,8 +275,8 @@ fn paint_switch(bounds: Bounds<Pixels>, window: &mut Window, travel_mm: f32, act
             Vec3(t1, t1, zt1),
             Vec3(t1, 0.16, zt1),
         ],
-        0x55C4B2,
-        Some(stroke_teal),
+        0x3F3F46,
+        Some(stroke_top),
     );
 
     // Top housing flat rim (+Z)
@@ -289,8 +289,8 @@ fn paint_switch(bounds: Bounds<Pixels>, window: &mut Window, travel_mm: f32, act
             Vec3(t1, t1, zt1),
             Vec3(-t1, t1, zt1),
         ],
-        0x82EADB,
-        Some(stroke_teal),
+        0x5C5C65,
+        Some(stroke_top),
     );
 
     // 4. Recessed stem well in center of top deck
@@ -304,10 +304,10 @@ fn paint_switch(bounds: Bounds<Pixels>, window: &mut Window, travel_mm: f32, act
             Vec3(well, well, zt1),
             Vec3(-well, well, zt1),
         ],
-        0x2D8073,
-        Some(stroke_teal),
+        0x232327,
+        Some(stroke_top),
     );
-    // Inner white dust-guard floor (brightens subtly when actuated)
+    // Inner dust-guard floor (warms to amber when actuated)
     let floor = 0.21;
     fill_poly(
         window,
@@ -318,7 +318,7 @@ fn paint_switch(bounds: Bounds<Pixels>, window: &mut Window, travel_mm: f32, act
             Vec3(floor, floor, zt1 - 0.03),
             Vec3(-floor, floor, zt1 - 0.03),
         ],
-        if actuated { 0xD8FFF6 } else { 0xECEFF3 },
+        if actuated { 0xF3B678 } else { 0x35353B },
         Some(stroke_stem),
     );
 
@@ -330,9 +330,9 @@ fn paint_switch(bounds: Bounds<Pixels>, window: &mut Window, travel_mm: f32, act
 
     let arm = 0.175;
     let half_w = 0.056;
-    let stem_top = if actuated { 0xFFFFFF } else { 0xF3F5F8 };
-    let stem_left = if actuated { 0xDFFAF3 } else { 0xD6DBE2 };
-    let stem_right = if actuated { 0xB8E6DB } else { 0xB4BCC7 };
+    let stem_top = if actuated { 0xF5B971 } else { 0xE5984E };
+    let stem_left = if actuated { 0xE09B4B } else { 0xC67D38 };
+    let stem_right = if actuated { 0xB8752F } else { 0x9E5E24 };
 
     // Paint back-to-front in isometric order:
     // 1) Back-left arm (-X)
@@ -444,7 +444,7 @@ pub fn render_iso_switch(travel_mm: f32, actuated: bool) -> impl IntoElement {
     .size_full()
 }
 
-/// Minimal vector brand mark: sculpted cobalt keycap with a crisp actuation pulse mark.
+/// Flat machined brand mark: anodized keycap silhouette with a copper actuation pulse.
 pub fn render_logo_mark() -> impl IntoElement {
     canvas(
         move |_, _, _| {},
@@ -472,124 +472,22 @@ pub fn render_logo_mark() -> impl IntoElement {
                 }
             };
 
-            // Keycap skirt (deep blue base) + top face (cobalt blue)
-            fill_round(14.0, 26.0, 100.0, 86.0, 18.0, 0x1D4ED8, window);
-            fill_round(14.0, 16.0, 100.0, 78.0, 16.0, 0x3B82F6, window);
+            // Machined graphite keycap base + face
+            fill_round(12.0, 22.0, 104.0, 92.0, 18.0, 0x262629, window);
+            fill_round(16.0, 16.0, 96.0, 82.0, 14.0, 0x19191B, window);
 
-            // Subtle bright top lip highlight
-            let mut lip = PathBuilder::fill();
-            lip.move_to(p(32.0, 22.0));
-            lip.line_to(p(96.0, 22.0));
-            lip.line_to(p(96.0, 27.0));
-            lip.line_to(p(32.0, 27.0));
-            lip.close();
-            if let Ok(path) = lip.build() {
-                window.paint_path(path, rgb(0x93C5FD));
-            }
-
-            // Crisp white magnetic actuation pulse line
-            let mut pulse = PathBuilder::stroke(px((9.5 * s).max(1.8)));
-            pulse.move_to(p(32.0, 56.0));
-            pulse.line_to(p(47.0, 56.0));
+            // Copper magnetic actuation pulse line
+            let mut pulse = PathBuilder::stroke(px((10.0 * s).max(1.8)));
+            pulse.move_to(p(32.0, 58.0));
+            pulse.line_to(p(47.0, 58.0));
             pulse.line_to(p(56.0, 38.0));
-            pulse.line_to(p(69.0, 74.0));
+            pulse.line_to(p(69.0, 76.0));
             pulse.line_to(p(79.0, 48.0));
-            pulse.line_to(p(86.0, 56.0));
-            pulse.line_to(p(96.0, 56.0));
+            pulse.line_to(p(86.0, 58.0));
+            pulse.line_to(p(96.0, 58.0));
             if let Ok(path) = pulse.build() {
-                window.paint_path(path, rgb(0xF8FAFC));
+                window.paint_path(path, rgb(0xE5984E));
             }
-        },
-    )
-    .size_full()
-}
-
-/// Renders the 2D pixel-art rustmaker mascot: a blocky critter body (wide head, side
-/// nub arms, four stubby legs) in cobalt blue with a dark-slate gaming headset, mic
-/// boom, and a tiny chest status LED. Grid: 15x11 pixels.
-pub fn render_mascot(thinking: bool) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let w = f32::from(bounds.size.width);
-            let h = f32::from(bounds.size.height);
-            let px_size = (w / 15.0).min(h / 11.0);
-            let ox = f32::from(bounds.origin.x) + (w - px_size * 15.0) * 0.5;
-            let oy = f32::from(bounds.origin.y) + (h - px_size * 11.0) * 0.5;
-
-            let rect = |gx: f32, gy: f32, gw: f32, gh: f32, color: u32, window: &mut Window| {
-                let mut pb = PathBuilder::fill();
-                let x0 = ox + gx * px_size;
-                let y0 = oy + gy * px_size;
-                let x1 = x0 + gw * px_size;
-                let y1 = y0 + gh * px_size;
-                pb.move_to(point(px(x0), px(y0)));
-                pb.line_to(point(px(x1), px(y0)));
-                pb.line_to(point(px(x1), px(y1)));
-                pb.line_to(point(px(x0), px(y1)));
-                pb.close();
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, rgb(color));
-                }
-            };
-
-            let body = 0x3B82F6; // Cobalt blue body
-            let body_hi = 0x60A5FA; // Sky-blue top highlight
-            let body_shade = 0x1D4ED8; // Deep-blue belly shade
-            let eye = 0x0B0F19; // Crisp dark pixel eyes
-            let glint = 0xF1F5F9; // Eye shine
-            let band = 0x1E293B; // Dark-slate headset band
-            let cup = 0x14B8A6; // Mint-teal headset earcups
-            let cup_hi = 0x5EEAD4; // Bright mint highlight
-            let mic_led = if thinking { 0xFBBF24 } else { 0x5EEAD4 }; // Mic & chest LED
-
-            // Headset headband over top of head
-            rect(3.0, 1.0, 9.0, 0.9, band, window);
-            rect(2.3, 1.8, 1.1, 1.6, band, window);
-            rect(11.6, 1.8, 1.1, 1.6, band, window);
-
-            // Top body highlight + main blocky body
-            rect(3.0, 2.2, 9.0, 0.9, body_hi, window);
-            rect(3.0, 3.1, 9.0, 4.1, body, window);
-            rect(3.0, 7.0, 9.0, 0.8, body_shade, window);
-
-            // Two blocky side nub arms
-            rect(1.0, 5.0, 2.0, 1.8, body, window);
-            rect(12.0, 5.0, 2.0, 1.8, body, window);
-
-            // Mint-teal headset earcups sitting on sides of head
-            rect(1.8, 3.2, 1.3, 2.4, cup, window);
-            rect(1.8, 3.2, 0.5, 0.9, cup_hi, window);
-            rect(11.9, 3.2, 1.3, 2.4, cup, window);
-            rect(12.7, 3.2, 0.5, 0.9, cup_hi, window);
-
-            // Tiny headset mic boom curving across lower-right cheek
-            rect(11.4, 5.5, 1.1, 0.55, band, window);
-            rect(9.4, 5.9, 2.1, 0.55, band, window);
-            rect(8.7, 5.8, 0.8, 0.8, mic_led, window);
-
-            // Two dark square eyes (squint slightly when thinking)
-            if thinking {
-                rect(4.6, 4.4, 1.5, 0.75, eye, window);
-                rect(8.9, 4.4, 1.5, 0.75, eye, window);
-                // Little thinking spark above headband
-                rect(11.5, 0.0, 0.9, 0.9, mic_led, window);
-            } else {
-                rect(4.7, 3.8, 1.4, 1.4, eye, window);
-                rect(8.9, 3.8, 1.4, 1.4, eye, window);
-                // Tiny eye glint pixels
-                rect(4.9, 4.0, 0.45, 0.45, glint, window);
-                rect(9.1, 4.0, 0.45, 0.45, glint, window);
-            }
-
-            // Tiny chest status LED pixel (like a keyboard Caps indicator)
-            rect(7.0, 6.2, 1.0, 0.6, mic_led, window);
-
-            // Four stubby pixel legs
-            rect(3.2, 7.8, 1.4, 2.2, body, window);
-            rect(5.5, 7.8, 1.4, 2.2, body, window);
-            rect(8.1, 7.8, 1.4, 2.2, body, window);
-            rect(10.4, 7.8, 1.4, 2.2, body, window);
         },
     )
     .size_full()
