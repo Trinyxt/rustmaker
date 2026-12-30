@@ -411,22 +411,58 @@ pub fn query_raw_report(
     Ok(rx)
 }
 
-pub fn read_all_state_for(preferred: Option<(u16, u16)>) -> Result<KeyboardState, String> {
-    let available = list_supported_devices()?;
-    let selected = if let Some((pv, pp)) = preferred {
-        available
-            .iter()
-            .find(|d| d.vid == pv && d.pid == pp)
-            .or_else(|| available.first())
-    } else {
-        available.first()
-    }
-    .ok_or_else(|| {
-        "No supported Epomaker/RongYuan HE keyboard found (VID 3151, 0xFFFF:0x0002).".to_string()
-    })?;
+/// Lightweight read-only snapshot of currently attached transports + optional dongle RF status.
+#[derive(Debug, Clone)]
+pub struct ConnectionSnapshot {
+    pub available: Vec<DetectedDevice>,
+    pub dongle: Option<DongleStatus>,
+}
 
+/// Probes currently attached RongYuan HID devices and (if a dongle is attached)
+/// its read-only `0xF7` status (battery / RF ready / paired).
+pub fn probe_connections() -> Result<ConnectionSnapshot, String> {
+    let available = list_supported_devices()?;
+    let has_dongle = available.iter().any(|d| d.kind == ConnectionKind::Dongle24G);
+    let dongle = if has_dongle {
+        try_read_dongle_status()
+    } else {
+        None
+    };
+    Ok(ConnectionSnapshot { available, dongle })
+}
+
+fn order_candidates(
+    available: &[DetectedDevice],
+    preferred: Option<(u16, u16)>,
+    dongle_rf_ready: Option<bool>,
+) -> Vec<DetectedDevice> {
+    let mut ordered = Vec::with_capacity(available.len());
+    if let Some((pv, pp)) = preferred
+        && let Some(pref) = available.iter().find(|d| d.vid == pv && d.pid == pp)
+    {
+        // If user was on 2.4G dongle, RF is down, and a Wired keyboard is now plugged in,
+        // try Wired first so switching 2.4G -> USB never stalls waiting on a dead RF link.
+        let skip_dead_dongle = pref.kind == ConnectionKind::Dongle24G
+            && dongle_rf_ready == Some(false)
+            && available.iter().any(|d| d.kind == ConnectionKind::Wired);
+        if !skip_dead_dongle {
+            ordered.push(pref.clone());
+        }
+    }
+    for d in available {
+        if !ordered.iter().any(|x| x.vid == d.vid && x.pid == d.pid) {
+            ordered.push(d.clone());
+        }
+    }
+    ordered
+}
+
+fn read_state_for_candidate(
+    selected: &DetectedDevice,
+    available: &[DetectedDevice],
+    dongle: Option<DongleStatus>,
+) -> Result<KeyboardState, String> {
     let (vid, pid, kind, model) = (selected.vid, selected.pid, selected.kind, selected.model);
-    let dongle = try_read_dongle_status();
     let (_api, device, product) = open_target(vid, pid).map_err(|e| e.to_string())?;
 
     let info_rx =
@@ -488,8 +524,31 @@ pub fn read_all_state_for(preferred: Option<(u16, u16)>) -> Result<KeyboardState
         sleep_bt,
         sleep_rf,
         dongle,
-        available,
+        available: available.to_vec(),
     })
+}
+
+pub fn read_all_state_for(preferred: Option<(u16, u16)>) -> Result<KeyboardState, String> {
+    let snap = probe_connections()?;
+    if snap.available.is_empty() {
+        return Err(
+            "No supported Epomaker/RongYuan HE keyboard found (VID 3151, 0xFFFF:0x0002)."
+                .to_string(),
+        );
+    }
+
+    let rf_ready = snap.dongle.map(|d| d.rf_ready);
+    let candidates = order_candidates(&snap.available, preferred, rf_ready);
+
+    let mut last_err = String::new();
+    for cand in &candidates {
+        match read_state_for_candidate(cand, &snap.available, snap.dongle) {
+            Ok(state) => return Ok(state),
+            Err(err) => last_err = err,
+        }
+    }
+
+    Err(last_err)
 }
 
 pub fn read_magnetism_snapshot(vid: u16, pid: u16, _profile: u8) -> Result<MagSnapshot, String> {
@@ -1130,5 +1189,34 @@ mod tests {
             classify_rongyuan_device(0x3151, 0x5033, "AULA WIN60 HE"),
             (ConnectionKind::Wired, DeviceModel::AulaWin60He)
         );
+    }
+
+    #[test]
+    fn prefers_wired_over_inactive_dongle_when_switching_to_usb() {
+        let wired = DetectedDevice {
+            vid: DEFAULT_VID,
+            pid: DEFAULT_PID,
+            kind: ConnectionKind::Wired,
+            model: DeviceModel::He75V2,
+            product: "Epomaker_HE75 V2".to_string(),
+        };
+        let dongle = DetectedDevice {
+            vid: DEFAULT_VID,
+            pid: DONGLE_PID,
+            kind: ConnectionKind::Dongle24G,
+            model: DeviceModel::Dongle24G,
+            product: "2.4G Dongle".to_string(),
+        };
+        let avail = vec![wired.clone(), dongle.clone()];
+
+        // Previously on 2.4G, RF went down because board switched to USB -> Wired first
+        let ordered = order_candidates(&avail, Some((DEFAULT_VID, DONGLE_PID)), Some(false));
+        assert_eq!(ordered[0].kind, ConnectionKind::Wired);
+        assert_eq!(ordered[1].kind, ConnectionKind::Dongle24G);
+
+        // Previously on 2.4G and RF is still active -> respect user's preferred 2.4G first, Wired fallback
+        let ordered_active = order_candidates(&avail, Some((DEFAULT_VID, DONGLE_PID)), Some(true));
+        assert_eq!(ordered_active[0].kind, ConnectionKind::Dongle24G);
+        assert_eq!(ordered_active[1].kind, ConnectionKind::Wired);
     }
 }

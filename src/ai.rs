@@ -24,7 +24,7 @@ pub const CLAUDE_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 pub const CLAUDE_MODELS_ENDPOINT: &str = "https://api.anthropic.com/v1/models";
 pub const CLAUDE_DEFAULT_MODEL: &str = "claude-sonnet-5-6";
 pub const NEXORIN_DEFAULT_BASE: &str = "https://ai.nexorin.xyz/v1";
-pub const NEXORIN_DEFAULT_MODEL: &str = "gpt-5.4";
+pub const NEXORIN_DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
 
 pub const CLAUDE_FALLBACK_MODELS: &[&str] = &[
     "claude-sonnet-5-6",
@@ -32,7 +32,12 @@ pub const CLAUDE_FALLBACK_MODELS: &[&str] = &[
     "claude-fable-5-2",
     "claude-haiku-5-5",
 ];
-pub const NEXORIN_FALLBACK_MODELS: &[&str] = &["gpt-5.4", "gpt-5.4-mini", "claude-sonnet-5-6"];
+pub const NEXORIN_FALLBACK_MODELS: &[&str] = &[
+    "deepseek-v4.1-flash",
+    "gpt-5.4",
+    "gpt-5.4-mini",
+    "claude-sonnet-5-6",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiProvider {
@@ -62,7 +67,7 @@ pub struct AiConfig {
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
-            provider: AiProvider::Claude,
+            provider: AiProvider::Nexorin,
             claude_api_key: String::new(),
             claude_model: CLAUDE_DEFAULT_MODEL.to_string(),
             nexorin_api_key: String::new(),
@@ -168,7 +173,7 @@ pub fn ensure_config_template() -> Result<PathBuf, String> {
     let template = format!(
         "# rustmaker AI assistant configuration\n\
          # provider = claude | nexorin\n\
-         provider=claude\n\
+         provider=nexorin\n\
          \n\
          # Anthropic Claude API\n\
          claude_api_key=\n\
@@ -279,6 +284,14 @@ pub struct ParsedReply {
     pub actions: Vec<AiAction>,
 }
 
+fn format_history_content(m: &ChatMessage) -> String {
+    if m.role == ChatRole::Assistant && !m.actions.is_empty() {
+        format!("{}\n[Applied: {}]", m.text, m.actions.join("; "))
+    } else {
+        m.text.clone()
+    }
+}
+
 pub fn build_claude_chat_body(
     model: &str,
     system_prompt: &str,
@@ -292,12 +305,12 @@ pub fn build_claude_chat_body(
                 ChatRole::User => "user",
                 ChatRole::Assistant => "assistant",
             };
-            json!({ "role": role, "content": m.text })
+            json!({ "role": role, "content": format_history_content(m) })
         })
         .collect();
     json!({
         "model": model,
-        "max_tokens": 1024,
+        "max_tokens": 4096,
         "system": system_prompt,
         "messages": messages,
     })
@@ -318,11 +331,11 @@ pub fn build_openai_chat_body(
             ChatRole::User => "user",
             ChatRole::Assistant => "assistant",
         };
-        messages.push(json!({ "role": role, "content": m.text }));
+        messages.push(json!({ "role": role, "content": format_history_content(m) }));
     }
     json!({
         "model": model,
-        "max_tokens": 1024,
+        "max_tokens": 4096,
         "messages": messages,
     })
 }
@@ -679,7 +692,7 @@ fn curl_post_json(url: &str, headers: &[(&str, &str)], body_json: &str) -> Resul
     cfg.push_str(&format!("data-binary = \"@{tmp_str}\"\n"));
 
     let mut cmd = Command::new("curl.exe");
-    cmd.args(["--silent", "--show-error", "--max-time", "30", "--config", "-"])
+    cmd.args(["--silent", "--show-error", "--max-time", "60", "--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

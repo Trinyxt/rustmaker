@@ -1,5 +1,6 @@
 mod ai;
 mod device;
+mod i18n;
 mod layout;
 mod protocol;
 mod switch3d;

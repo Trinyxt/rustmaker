@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -14,11 +14,12 @@ use crate::ai::{
 };
 use crate::device::{
     ConfigPreset, ConnectionKind, DEFAULT_PID, DEFAULT_VID, DepthMonitor, DetectedDevice,
-    DeviceModel, KeyboardState, MagSnapshot, delete_preset, list_presets, read_all_state_for,
-    read_magnetism_snapshot, save_preset, write_both_leds, write_debounce, write_key_modes_fw,
-    write_led, write_magnetism_keys_mapped, write_options, write_polling, write_profile,
-    write_sled, write_sleep, write_snap_pair,
+    DeviceModel, KeyboardState, MagSnapshot, delete_preset, list_presets, probe_connections,
+    read_all_state_for, read_magnetism_snapshot, save_preset, write_both_leds, write_debounce,
+    write_key_modes_fw, write_led, write_magnetism_keys_mapped, write_options, write_polling,
+    write_profile, write_sled, write_sleep, write_snap_pair,
 };
+use crate::i18n::{Language, UiPalette, UiPrefs, UiThemeId, load_ui_prefs, save_ui_prefs};
 use crate::layout::{
     KeyState, he75_v2_fw_index_by_label, layout_rows, matching_indices, total_keys,
 };
@@ -26,37 +27,11 @@ use crate::protocol::{
     DongleStatus, KbOptions, LED_CATEGORIES, LedParams, POLLING_RATES_HZ, led_modes_in_category,
     parse_led_mode, polling_rate_code, polling_rate_hz,
 };
-use crate::switch3d::{render_iso_switch, render_logo_mark};
+use crate::switch3d::{
+    MascotMood, render_animated_logo_mark, render_iso_switch, render_logo_mark, render_mascot,
+};
 
-// Machined graphite neutral ramp (per unslop tokens) + single anodized copper accent
-const BG_DEEP: u32 = 0x0F0F10;
-const BG_BASE: u32 = 0x141415;
-const BG_CARD: u32 = 0x19191B;
-const BG_RAISED: u32 = 0x232325;
-const BG_RAISED_HOVER: u32 = 0x2C2C30;
-const BG_TRACK: u32 = 0x2E2E32;
-
-const BORDER_SUBTLE: u32 = 0x252528;
-const BORDER_STRONG: u32 = 0x35353A;
-
-const TEXT_PRIMARY: u32 = 0xEDEDED;
-const TEXT_SECONDARY: u32 = 0xA1A1A6;
-const TEXT_MUTED: u32 = 0x7A7A82;
-
-// Primary action on dark: crisp off-white with dark text
-const PRIMARY_BG: u32 = 0xEDEDED;
-const PRIMARY_HOVER: u32 = 0xFFFFFF;
-const PRIMARY_TEXT: u32 = 0x141415;
-
-// Single copper/amber instrument accent (selection, active indicator, actuation threshold)
-const ACCENT: u32 = 0xE5984E;
-const ACCENT_BG: u32 = 0x241C14;
-const ACCENT_BORDER: u32 = 0x8F5E30;
-
-// Toned semantic colors
-const OK_GREEN: u32 = 0x4CC38A;
-const ERR_RED: u32 = 0xE5484D;
-
+const UI_FONT: &str = "Segoe UI";
 const MONO_FONT: &str = "Consolas";
 
 const SWATCHES: &[(&str, u8, u8, u8)] = &[
@@ -82,7 +57,6 @@ const RATE_LATENCY: &[&str] = &[
     "0.125 ms", "0.25 ms", "0.5 ms", "1 ms", "2 ms", "4 ms", "8 ms",
 ];
 
-// Fine-grained horizontal slider stops (smooth click + drag across responsive width)
 const ACT_STOPS_CMM: &[u16] = &[
     10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 161, 170, 180, 190, 200,
     210, 220, 235, 250, 265, 280, 300, 320, 340, 360, 380,
@@ -105,6 +79,7 @@ enum Tab {
     Lighting,
     Performance,
     Profiles,
+    About,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -200,6 +175,18 @@ pub struct RustmakerApp {
     busy: bool,
     unsaved_he: bool,
 
+    // UI Preferences (Theme + Language) & Appearance popover
+    prefs: UiPrefs,
+    appearance_open: bool,
+    appearance_t: f32,
+    tab_t: f32,
+    ui_anim_running: bool,
+
+    // Startup animation & mascot blink
+    startup_t: f32,
+    startup_done: bool,
+    mascot_blink: bool,
+
     // Connection state
     connected: bool,
     vid: u16,
@@ -231,6 +218,11 @@ pub struct RustmakerApp {
     sleep_bt: u8,
     sleep_rf: u8,
 
+    // Coalescing instant LED sync
+    led_dirty_main: bool,
+    led_dirty_side: bool,
+    led_sync_in_flight: bool,
+
     // Hall-Effect interactive state
     mag: Option<MagSnapshot>,
     key_states: Vec<KeyState>,
@@ -244,9 +236,8 @@ pub struct RustmakerApp {
     live_key_idx: u8,
     monitor_enabled: bool,
 
-    // Live animated RGB preview
+    // Always-on live RGB preview
     rgb_phase: f32,
-    rgb_anim_playing: bool,
     rgb_anim_running: bool,
     rgb_ripple_origin: Option<(f32, f32, f32)>,
     rgb_rand_seed: u32,
@@ -275,6 +266,13 @@ pub struct RustmakerApp {
     ai_messages: Vec<ChatMessage>,
     ai_input: String,
     ai_cursor: usize,
+    ai_select_all: bool,
+    ai_panel_t: f32,
+    ai_anim_phase: f32,
+    ai_anim_running: bool,
+    ai_msg_t: f32,
+    mascot_mood: MascotMood,
+    mascot_mood_ticks: u16,
     ai_focus: FocusHandle,
     ai_scroll: ScrollHandle,
 }
@@ -287,6 +285,7 @@ impl RustmakerApp {
         for idx in matching_indices(DeviceModel::He75V2, "wasd") {
             selected_keys.insert(idx);
         }
+        let prefs = load_ui_prefs();
         let ai_cfg = load_config();
         let ai_models = ai_cfg.fallback_models();
         let ai_focus = cx.focus_handle();
@@ -297,6 +296,14 @@ impl RustmakerApp {
             led_category: "Static",
             busy: false,
             unsaved_he: false,
+            prefs,
+            appearance_open: false,
+            appearance_t: 0.0,
+            tab_t: 1.0,
+            ui_anim_running: false,
+            startup_t: 0.0,
+            startup_done: false,
+            mascot_blink: false,
             connected: false,
             vid: DEFAULT_VID,
             pid: DEFAULT_PID,
@@ -315,7 +322,7 @@ impl RustmakerApp {
             led: LedParams {
                 mode: 1,
                 speed: 2,
-                brightness: 2,
+                brightness: 3,
                 options: 0x07,
                 r: 229,
                 g: 152,
@@ -342,6 +349,9 @@ impl RustmakerApp {
             },
             sleep_bt: 5,
             sleep_rf: 5,
+            led_dirty_main: false,
+            led_dirty_side: false,
+            led_sync_in_flight: false,
             mag: None,
             key_states: vec![KeyState::default(); total_keys(DeviceModel::He75V2)],
             selected_keys,
@@ -352,7 +362,6 @@ impl RustmakerApp {
             live_key_idx: 0,
             monitor_enabled: false,
             rgb_phase: 0.0,
-            rgb_anim_playing: true,
             rgb_anim_running: false,
             rgb_ripple_origin: None,
             rgb_rand_seed: 0x5A17_C3E1,
@@ -375,11 +384,216 @@ impl RustmakerApp {
             ai_messages: Vec::new(),
             ai_input: String::new(),
             ai_cursor: 0,
+            ai_select_all: false,
+            ai_panel_t: 0.0,
+            ai_anim_phase: 0.0,
+            ai_anim_running: false,
+            ai_msg_t: 1.0,
+            mascot_mood: MascotMood::Idle,
+            mascot_mood_ticks: 0,
             ai_focus,
             ai_scroll: ScrollHandle::new(),
         };
+
+        app.start_intro_animation(cx);
+        app.start_mascot_blink_loop(cx);
+        app.start_connection_watcher(cx);
         app.refresh(cx);
         app
+    }
+
+    fn palette(&self) -> UiPalette {
+        self.prefs.theme.palette()
+    }
+
+    fn tr(&self, key: &'static str) -> &'static str {
+        self.prefs.language.tr(key)
+    }
+
+    fn start_intro_animation(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let total_ms = 1150.0_f32;
+            let step_ms = 16_u64;
+            let mut elapsed = 0.0_f32;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(step_ms))
+                    .await;
+                elapsed += step_ms as f32;
+                let done = elapsed >= total_ms;
+                let t = (elapsed / total_ms).clamp(0.0, 1.0);
+                let keep = this.update(cx, |app, cx| {
+                    if app.startup_done {
+                        return false;
+                    }
+                    app.startup_t = t;
+                    if done {
+                        app.startup_done = true;
+                    }
+                    cx.notify();
+                    !done
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_mascot_blink_loop(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(3400))
+                    .await;
+                let ok = this.update(cx, |app, cx| {
+                    app.mascot_blink = true;
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(140))
+                    .await;
+                let ok = this.update(cx, |app, cx| {
+                    app.mascot_blink = false;
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Watches for USB <-> 2.4 GHz transport switches, unplugs, reconnects, and dongle battery updates.
+    fn start_connection_watcher(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1200))
+                    .await;
+
+                let should_probe = this.update(cx, |app, _cx| {
+                    !app.busy && !app.custom_running && !app.led_sync_in_flight
+                });
+                match should_probe {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(_) => break,
+                }
+
+                let probe_task = cx
+                    .background_executor()
+                    .spawn(async move { probe_connections() });
+                let Ok(snap) = probe_task.await else {
+                    continue;
+                };
+
+                let delay_switch: Option<(u16, u16)> = match this.update(cx, |app, cx| {
+                    let p = app.palette();
+                    let had_wired = app
+                        .available
+                        .iter()
+                        .any(|d| d.kind == ConnectionKind::Wired);
+                    let wired_now = snap
+                        .available
+                        .iter()
+                        .find(|d| d.kind == ConnectionKind::Wired)
+                        .cloned();
+                    let dongle_now = snap
+                        .available
+                        .iter()
+                        .find(|d| d.kind == ConnectionKind::Dongle24G)
+                        .cloned();
+                    let active_present = snap
+                        .available
+                        .iter()
+                        .any(|d| d.vid == app.vid && d.pid == app.pid);
+
+                    let list_changed = app.available != snap.available;
+                    let dongle_changed = app.dongle != snap.dongle;
+                    app.available = snap.available.clone();
+                    if dongle_changed {
+                        app.dongle = snap.dongle;
+                    }
+
+                    // 1. Switched 2.4G -> USB Wired (wired interface just appeared, or dongle RF dropped while wired is present)
+                    if let Some(wired) = wired_now {
+                        let newly_plugged = !had_wired;
+                        let dongle_rf_lost = app.connected
+                            && app.kind == ConnectionKind::Dongle24G
+                            && snap.dongle.map(|d| !d.rf_ready).unwrap_or(false);
+                        if !app.connected || newly_plugged || dongle_rf_lost {
+                            if app.vid != wired.vid || app.pid != wired.pid || !app.connected {
+                                app.push_log("USB", "Switched to Wired USB", p.accent);
+                                app.refresh_device(Some((wired.vid, wired.pid)), cx);
+                                return None;
+                            }
+                        }
+                    }
+
+                    // 2. Switched USB Wired -> 2.4G Dongle (wired vanished while dongle is attached)
+                    if app.connected && !active_present {
+                        if let Some(dongle) = dongle_now {
+                            app.push_log("2.4G", "USB unplugged · switching to 2.4 GHz", p.accent);
+                            app.status_is_err = false;
+                            app.status_line = "Switching to 2.4 GHz".to_string();
+                            cx.notify();
+                            return Some((dongle.vid, dongle.pid));
+                        } else {
+                            // Everything unplugged
+                            app.connected = false;
+                            app.dongle = None;
+                            if app.monitor_enabled {
+                                app.monitor_enabled = false;
+                                app.depth_monitor = None;
+                                app.live_depth_cmm = 0;
+                            }
+                            app.status_is_err = true;
+                            app.status_line = "Disconnected".to_string();
+                            app.push_log("HID", "Keyboard disconnected", p.err_red);
+                            cx.notify();
+                            return None;
+                        }
+                    }
+
+                    // 3. Previously disconnected -> dongle RF came alive
+                    if !app.connected
+                        && let Some(dongle) = dongle_now
+                        && snap.dongle.map(|d| d.rf_ready).unwrap_or(false)
+                    {
+                        app.push_log("2.4G", "2.4 GHz link ready · reconnecting", p.ok_green);
+                        app.refresh_device(Some((dongle.vid, dongle.pid)), cx);
+                        return None;
+                    }
+
+                    if list_changed || dongle_changed {
+                        cx.notify();
+                    }
+                    None
+                }) {
+                    Ok(opt) => opt,
+                    Err(_) => break,
+                };
+
+                // Give the keyboard ~450 ms to finish its RF handshake after USB unplug before querying 2.4G
+                if let Some((dv, dp)) = delay_switch {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(450))
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if !app.busy {
+                            app.refresh_device(Some((dv, dp)), cx);
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn push_log(&mut self, tag: &'static str, message: impl Into<String>, color: u32) {
@@ -395,6 +609,10 @@ impl RustmakerApp {
     }
 
     fn apply_state(&mut self, state: KeyboardState) {
+        let p = self.palette();
+        let prev_transport = self.connected.then_some((self.vid, self.pid, self.kind));
+        let prev_key_count = self.key_states.len();
+
         self.connected = true;
         self.vid = state.vid;
         self.pid = state.pid;
@@ -423,21 +641,43 @@ impl RustmakerApp {
         self.available = state.available;
         self.mag = None;
         self.unsaved_he = false;
-        self.key_states = vec![KeyState::default(); total_keys(state.model)];
-        self.selected_keys.clear();
-        for idx in matching_indices(state.model, "wasd") {
-            self.selected_keys.insert(idx);
+
+        let new_key_count = total_keys(state.model);
+        if new_key_count != prev_key_count || self.selected_keys.is_empty() {
+            self.key_states = vec![KeyState::default(); new_key_count];
+            self.selected_keys.clear();
+            for idx in matching_indices(state.model, "wasd") {
+                self.selected_keys.insert(idx);
+            }
         }
+
+        // Rebind live depth monitor if transport changed while monitoring was active
+        if let Some((pv, pp, pk)) = prev_transport
+            && (pv != self.vid || pp != self.pid)
+        {
+            if self.monitor_enabled {
+                self.depth_monitor = Some(DepthMonitor::start(self.vid, self.pid));
+                self.live_depth_cmm = 0;
+            }
+            self.push_log(
+                "Switch",
+                format!("{} → {}", pk.label(), self.kind.label()),
+                p.accent,
+            );
+        }
+
         self.status_is_err = false;
         self.status_line = format!(
-            "Profile {} · {} Hz",
+            "{} · {} {} · {} Hz",
+            self.kind.label(),
+            self.tr("prof_profile"),
             self.profile + 1,
             polling_rate_hz(state.polling_code).unwrap_or(0)
         );
         self.push_log(
             "Read",
             format!("{} · FW {:04X}", self.model.label(), state.fw_version),
-            OK_GREEN,
+            p.ok_green,
         );
     }
 
@@ -451,7 +691,7 @@ impl RustmakerApp {
         }
         self.busy = true;
         self.status_is_err = false;
-        self.status_line = "Syncing keyboard".to_string();
+        self.status_line = self.tr("nav_syncing").to_string();
         cx.notify();
 
         let task = cx
@@ -460,6 +700,7 @@ impl RustmakerApp {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
+                let err_red = app.palette().err_red;
                 app.busy = false;
                 match result {
                     Ok(state) => {
@@ -472,7 +713,7 @@ impl RustmakerApp {
                         app.connected = false;
                         app.status_is_err = true;
                         app.status_line = err.clone();
-                        app.push_log("Error", err, ERR_RED);
+                        app.push_log("Error", err, err_red);
                     }
                 }
                 cx.notify();
@@ -559,7 +800,8 @@ impl RustmakerApp {
                         app.mag = Some(snap);
                         app.unsaved_he = false;
                         app.status_line = format!(
-                            "Profile {} · {} Hz",
+                            "{} {} · {} Hz",
+                            app.tr("prof_profile"),
                             app.profile + 1,
                             polling_rate_hz(app.polling_code).unwrap_or(0)
                         );
@@ -575,8 +817,9 @@ impl RustmakerApp {
         .detach();
     }
 
+    /// Always-on live RGB preview loop while on the Lighting tab.
     fn ensure_rgb_anim(&mut self, cx: &mut Context<Self>) {
-        if self.rgb_anim_running || !self.rgb_anim_playing || self.tab != Tab::Lighting {
+        if self.rgb_anim_running || self.tab != Tab::Lighting {
             return;
         }
         self.rgb_anim_running = true;
@@ -586,7 +829,7 @@ impl RustmakerApp {
                     .timer(Duration::from_millis(33))
                     .await;
                 let keep = this.update(cx, |app, cx| {
-                    if app.tab != Tab::Lighting || !app.rgb_anim_playing {
+                    if app.tab != Tab::Lighting {
                         app.rgb_anim_running = false;
                         return false;
                     }
@@ -607,10 +850,114 @@ impl RustmakerApp {
         .detach();
     }
 
+    /// Instant-update LED writer: coalesces rapid slider drags and writes immediately to HID.
+    fn schedule_led_instant_sync(&mut self, main: bool, side: bool, cx: &mut Context<Self>) {
+        self.stop_custom_fx(cx);
+        if main {
+            self.led_dirty_main = true;
+        }
+        if side {
+            self.led_dirty_side = true;
+        }
+        cx.notify();
+
+        if !self.connected || self.led_sync_in_flight {
+            return;
+        }
+        self.led_sync_in_flight = true;
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                let debounce_ms = match this.update(cx, |app, _| match app.kind {
+                    ConnectionKind::Wired => 40u64,
+                    ConnectionKind::Dongle24G => 120u64,
+                }) {
+                    Ok(ms) => ms,
+                    Err(_) => break,
+                };
+                cx.background_executor()
+                    .timer(Duration::from_millis(debounce_ms))
+                    .await;
+
+                let next_job = this.update(cx, |app, _cx| {
+                    if !app.connected || (!app.led_dirty_main && !app.led_dirty_side) {
+                        app.led_sync_in_flight = false;
+                        return None;
+                    }
+                    let dm = app.led_dirty_main;
+                    let ds = app.led_dirty_side;
+                    app.led_dirty_main = false;
+                    app.led_dirty_side = false;
+                    Some((app.vid, app.pid, dm, ds, app.led, app.sled))
+                });
+
+                let Ok(Some((vid, pid, dm, ds, mp, sp))) = next_job else {
+                    break;
+                };
+
+                let task = cx.background_executor().spawn(async move {
+                    if dm && ds {
+                        write_both_leds(vid, pid, mp, sp)
+                    } else if dm {
+                        write_led(vid, pid, mp)
+                    } else {
+                        write_sled(vid, pid, sp)
+                    }
+                });
+
+                let res = task.await;
+                let cont = this.update(cx, |app, cx| {
+                    let err_red = app.palette().err_red;
+                    match res {
+                        Ok(()) => {
+                            app.status_is_err = false;
+                            app.status_line = format!(
+                                "{} · {}",
+                                app.tr("led_instant_badge"),
+                                app.active_led().mode_name()
+                            );
+                        }
+                        Err(err) => {
+                            app.led_sync_in_flight = false;
+                            app.led_dirty_main = false;
+                            app.led_dirty_side = false;
+                            app.status_is_err = true;
+                            app.status_line = format!("LED sync error: {err}");
+                            app.push_log("Error", err, err_red);
+                            // Transport may have switched (USB <-> 2.4G); auto-reprobe
+                            app.refresh_device(None, cx);
+                            return false;
+                        }
+                    }
+                    cx.notify();
+                    if app.led_dirty_main || app.led_dirty_side {
+                        true
+                    } else {
+                        app.led_sync_in_flight = false;
+                        false
+                    }
+                });
+
+                if !matches!(cont, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn sync_active_led(&mut self, cx: &mut Context<Self>) {
+        match self.led_zone {
+            LedZone::Main => self.schedule_led_instant_sync(true, false, cx),
+            LedZone::Side => self.schedule_led_instant_sync(false, true, cx),
+        }
+    }
+
     fn start_custom_fx(&mut self, cx: &mut Context<Self>) {
         if self.custom_running {
             return;
         }
+        let accent = self.palette().accent;
         self.custom_running = true;
         self.custom_phase = 0.0;
         self.custom_in_flight = false;
@@ -623,17 +970,19 @@ impl RustmakerApp {
         self.push_log(
             "FX",
             format!("Started {} ({rate_label})", self.custom_fx.label()),
-            ACCENT,
+            accent,
         );
-
-        let tick_ms = match self.kind {
-            ConnectionKind::Wired => 100,
-            ConnectionKind::Dongle24G => 330,
-        };
-        let dt = tick_ms as f32 / 1000.0;
 
         cx.spawn(async move |this, cx| {
             loop {
+                let tick_ms = match this.update(cx, |app, _| match app.kind {
+                    ConnectionKind::Wired => 100u64,
+                    ConnectionKind::Dongle24G => 330u64,
+                }) {
+                    Ok(ms) => ms,
+                    Err(_) => break,
+                };
+                let dt = tick_ms as f32 / 1000.0;
                 cx.background_executor()
                     .timer(Duration::from_millis(tick_ms))
                     .await;
@@ -694,12 +1043,13 @@ impl RustmakerApp {
                         });
                         let res = task.await;
                         let _ = this.update(cx, |app, cx| {
+                            let err_red = app.palette().err_red;
                             app.custom_in_flight = false;
                             if let Err(err) = res {
                                 app.custom_running = false;
                                 app.status_is_err = true;
                                 app.status_line = format!("Custom FX stopped: {err}");
-                                app.push_log("Error", err, ERR_RED);
+                                app.push_log("Error", err, err_red);
                                 cx.notify();
                             }
                         });
@@ -717,10 +1067,11 @@ impl RustmakerApp {
         if !self.custom_running {
             return;
         }
+        let muted = self.palette().text_muted;
         self.custom_running = false;
         self.status_is_err = false;
         self.status_line = "Custom FX stopped".to_string();
-        self.push_log("FX", "Stopped", TEXT_MUTED);
+        self.push_log("FX", "Stopped", muted);
         cx.notify();
     }
 
@@ -793,18 +1144,21 @@ impl RustmakerApp {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
+                let p = app.palette();
                 app.busy = false;
                 match result {
                     Ok(()) => {
                         app.status_is_err = false;
                         app.unsaved_he = false;
                         app.status_line = format!("Saved · {label}");
-                        app.push_log("Saved", label, OK_GREEN);
+                        app.push_log("Saved", label, p.ok_green);
                     }
                     Err(err) => {
                         app.status_is_err = true;
                         app.status_line = format!("Write failed: {err}");
-                        app.push_log("Error", err, ERR_RED);
+                        app.push_log("Error", err, p.err_red);
+                        // Re-probe transports in case the user just switched USB <-> 2.4G
+                        app.refresh_device(None, cx);
                     }
                 }
                 cx.notify();
@@ -857,6 +1211,7 @@ impl RustmakerApp {
     }
 
     fn save_current_preset(&mut self, cx: &mut Context<Self>) {
+        let p = self.palette();
         let name = format!("Preset-{}", self.next_preset_slot);
         let preset = ConfigPreset {
             name: name.clone(),
@@ -874,12 +1229,12 @@ impl RustmakerApp {
                 self.next_preset_slot += 1;
                 self.presets = list_presets();
                 self.status_line = format!("Saved {name}");
-                self.push_log("Preset", format!("Saved {name}"), OK_GREEN);
+                self.push_log("Preset", format!("Saved {name}"), p.ok_green);
             }
             Err(err) => {
                 self.status_is_err = true;
                 self.status_line = err.clone();
-                self.push_log("Error", err, ERR_RED);
+                self.push_log("Error", err, p.err_red);
             }
         }
         cx.notify();
@@ -928,16 +1283,77 @@ impl RustmakerApp {
         .detach();
     }
 
+    fn current_mascot_mood(&self) -> MascotMood {
+        if self.ai_busy {
+            MascotMood::Thinking
+        } else {
+            self.mascot_mood
+        }
+    }
+
+    fn ensure_ai_anim(&mut self, cx: &mut Context<Self>) {
+        if self.ai_anim_running {
+            return;
+        }
+        self.ai_anim_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
+                let keep = this.update(cx, |app, cx| {
+                    let target_t = if app.ai_open { 1.0 } else { 0.0 };
+                    let diff = target_t - app.ai_panel_t;
+                    if diff.abs() > 0.01 {
+                        app.ai_panel_t = (app.ai_panel_t + diff * 0.30).clamp(0.0, 1.0);
+                    } else {
+                        app.ai_panel_t = target_t;
+                    }
+
+                    if app.ai_msg_t < 1.0 {
+                        app.ai_msg_t = (app.ai_msg_t + 0.14).min(1.0);
+                    }
+
+                    app.ai_anim_phase += 0.033;
+
+                    if app.mascot_mood_ticks > 0 {
+                        app.mascot_mood_ticks -= 1;
+                        if app.mascot_mood_ticks == 0 {
+                            app.mascot_mood = MascotMood::Idle;
+                        }
+                    }
+
+                    let still_needed = app.ai_open
+                        || app.ai_panel_t > 0.01
+                        || app.ai_busy
+                        || app.mascot_mood_ticks > 0;
+                    if !still_needed {
+                        app.ai_anim_running = false;
+                    }
+                    cx.notify();
+                    still_needed
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn toggle_ai_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ai_open = !self.ai_open;
         if !self.ai_open {
             self.ai_settings_open = false;
+            self.ai_select_all = false;
         } else {
+            self.appearance_open = false;
             self.ai_focus.focus(window);
             if self.ai_cfg.active_key_present() && self.ai_models.len() <= 3 {
                 self.refresh_ai_models(cx);
             }
         }
+        self.ensure_ai_anim(cx);
         cx.notify();
     }
 
@@ -965,29 +1381,62 @@ impl RustmakerApp {
         self.ai_cursor = self.ai_cursor.min(char_len);
 
         if key == "escape" {
-            if self.ai_settings_open {
+            if self.ai_select_all {
+                self.ai_select_all = false;
+            } else if self.ai_settings_open {
                 self.ai_settings_open = false;
             } else {
                 self.ai_open = false;
+                self.ensure_ai_anim(cx);
             }
             cx.notify();
             return;
         }
 
+        // Ctrl+A / Cmd+A: select all text in the composer
+        if (mods.control || mods.platform) && key.eq_ignore_ascii_case("a") {
+            if !self.ai_input.is_empty() {
+                self.ai_select_all = true;
+                self.ai_cursor = char_len;
+                cx.notify();
+            }
+            return;
+        }
+
+        // Ctrl+X: cut input to clipboard
+        if (mods.control || mods.platform) && key.eq_ignore_ascii_case("x") {
+            if !self.ai_input.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(self.ai_input.clone()));
+                self.ai_input.clear();
+                self.ai_cursor = 0;
+                self.ai_select_all = false;
+                cx.notify();
+            }
+            return;
+        }
+
+        // Ctrl+V: paste (replaces all if Ctrl+A selected)
         if (mods.control || mods.platform) && key.eq_ignore_ascii_case("v") {
             if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let clean: String = clip
                     .chars()
                     .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
                     .collect();
-                let byte_idx = self.ai_cursor_byte_index();
-                self.ai_input.insert_str(byte_idx, &clean);
-                self.ai_cursor += clean.chars().count();
+                if self.ai_select_all {
+                    self.ai_input = clean;
+                    self.ai_cursor = self.ai_input.chars().count();
+                    self.ai_select_all = false;
+                } else {
+                    let byte_idx = self.ai_cursor_byte_index();
+                    self.ai_input.insert_str(byte_idx, &clean);
+                    self.ai_cursor += clean.chars().count();
+                }
                 cx.notify();
             }
             return;
         }
 
+        // Ctrl+C: copy input to clipboard
         if (mods.control || mods.platform) && key.eq_ignore_ascii_case("c") {
             if !self.ai_input.is_empty() {
                 cx.write_to_clipboard(ClipboardItem::new_string(self.ai_input.clone()));
@@ -995,35 +1444,49 @@ impl RustmakerApp {
             return;
         }
 
-        if (mods.control || mods.platform) && (key.eq_ignore_ascii_case("u") || key.eq_ignore_ascii_case("l")) {
+        if (mods.control || mods.platform)
+            && (key.eq_ignore_ascii_case("u") || key.eq_ignore_ascii_case("l"))
+        {
             self.ai_input.clear();
             self.ai_cursor = 0;
+            self.ai_select_all = false;
             cx.notify();
             return;
         }
 
         match key {
             "left" => {
-                if self.ai_cursor > 0 {
+                if self.ai_select_all {
+                    self.ai_select_all = false;
+                    self.ai_cursor = 0;
+                    cx.notify();
+                } else if self.ai_cursor > 0 {
                     self.ai_cursor -= 1;
                     cx.notify();
                 }
             }
             "right" => {
-                if self.ai_cursor < char_len {
+                if self.ai_select_all {
+                    self.ai_select_all = false;
+                    self.ai_cursor = char_len;
+                    cx.notify();
+                } else if self.ai_cursor < char_len {
                     self.ai_cursor += 1;
                     cx.notify();
                 }
             }
             "home" => {
+                self.ai_select_all = false;
                 self.ai_cursor = 0;
                 cx.notify();
             }
             "end" => {
+                self.ai_select_all = false;
                 self.ai_cursor = char_len;
                 cx.notify();
             }
             "enter" => {
+                self.ai_select_all = false;
                 if !mods.shift {
                     let msg = self.ai_input.trim().to_string();
                     if !msg.is_empty() && !self.ai_busy {
@@ -1039,7 +1502,12 @@ impl RustmakerApp {
                 }
             }
             "backspace" => {
-                if self.ai_cursor > 0 {
+                if self.ai_select_all {
+                    self.ai_input.clear();
+                    self.ai_cursor = 0;
+                    self.ai_select_all = false;
+                    cx.notify();
+                } else if self.ai_cursor > 0 {
                     if mods.control {
                         let before_byte = self.ai_cursor_byte_index();
                         let before = &self.ai_input[..before_byte];
@@ -1057,7 +1525,12 @@ impl RustmakerApp {
                 }
             }
             "delete" => {
-                if self.ai_cursor < char_len {
+                if self.ai_select_all {
+                    self.ai_input.clear();
+                    self.ai_cursor = 0;
+                    self.ai_select_all = false;
+                    cx.notify();
+                } else if self.ai_cursor < char_len {
                     let start_byte = self.ai_cursor_byte_index();
                     let next_byte = self
                         .ai_input
@@ -1070,24 +1543,30 @@ impl RustmakerApp {
                 }
             }
             "space" if !mods.control && !mods.platform && !mods.alt => {
-                let byte_idx = self.ai_cursor_byte_index();
-                self.ai_input.insert(byte_idx, ' ');
-                self.ai_cursor += 1;
+                if self.ai_select_all {
+                    self.ai_input = " ".to_string();
+                    self.ai_cursor = 1;
+                    self.ai_select_all = false;
+                } else {
+                    let byte_idx = self.ai_cursor_byte_index();
+                    self.ai_input.insert(byte_idx, ' ');
+                    self.ai_cursor += 1;
+                }
                 cx.notify();
             }
             _ if !mods.control && !mods.platform && !mods.alt => {
                 if let Some(ch) = &ks.key_char {
-                    let mut pushed = 0usize;
-                    let mut byte_idx = self.ai_cursor_byte_index();
-                    for c in ch.chars() {
-                        if !c.is_control() {
-                            self.ai_input.insert(byte_idx, c);
-                            byte_idx += c.len_utf8();
-                            pushed += 1;
+                    let clean: String = ch.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        if self.ai_select_all {
+                            self.ai_input = clean;
+                            self.ai_cursor = self.ai_input.chars().count();
+                            self.ai_select_all = false;
+                        } else {
+                            let byte_idx = self.ai_cursor_byte_index();
+                            self.ai_input.insert_str(byte_idx, &clean);
+                            self.ai_cursor += clean.chars().count();
                         }
-                    }
-                    if pushed > 0 {
-                        self.ai_cursor += pushed;
                         cx.notify();
                     }
                 }
@@ -1097,7 +1576,6 @@ impl RustmakerApp {
     }
 
     fn build_ai_system_prompt(&self) -> String {
-        let ks = self.active_key_state();
         let bat = self
             .dongle
             .map(|d| format!("{}% (charging={})", d.battery_pct, d.charging))
@@ -1107,6 +1585,7 @@ impl RustmakerApp {
             Tab::Lighting => "lighting",
             Tab::Performance => "performance",
             Tab::Profiles => "profiles",
+            Tab::About => "about",
         };
         let preset_names: Vec<&str> = self.presets.iter().map(|p| p.name.as_str()).collect();
         let presets_str = if preset_names.is_empty() {
@@ -1115,27 +1594,160 @@ impl RustmakerApp {
             preset_names.join(", ")
         };
 
+        let rows = layout_rows(self.model);
+        let mut total_board_keys = 0usize;
+        let mut selected_labels: Vec<&'static str> = Vec::new();
+        let mut groups: BTreeMap<(u16, u16, bool, u16, u16, u16, u16, u8), Vec<&'static str>> =
+            BTreeMap::new();
+
+        for row in &rows {
+            for k in row {
+                total_board_keys += 1;
+                if self.selected_keys.contains(&k.index) {
+                    selected_labels.push(k.label);
+                }
+                let st = self.key_states.get(k.index).copied().unwrap_or_default();
+                let key_cfg = (
+                    st.press_cmm,
+                    st.lift_cmm,
+                    st.rt_enabled,
+                    st.rt_press_cmm,
+                    st.rt_lift_cmm,
+                    st.top_dz_cmm,
+                    st.bottom_dz_cmm,
+                    st.base_mode,
+                );
+                groups.entry(key_cfg).or_default().push(k.label);
+            }
+        }
+
+        let selected_str = if selected_labels.is_empty() {
+            "none".to_string()
+        } else if selected_labels.len() == total_board_keys {
+            format!("all {total_board_keys} keys")
+        } else if selected_labels.len() <= 16 {
+            format!("{} [{}]", selected_labels.len(), selected_labels.join(", "))
+        } else {
+            format!("{} keys", selected_labels.len())
+        };
+
+        let mut sorted_groups: Vec<_> = groups.into_iter().collect();
+        sorted_groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+
+        let mode_label = |m: u8| match m {
+            0 => "Normal",
+            2 => "DKS",
+            3 => "Mod-Tap",
+            4 => "Toggle",
+            7 => "SnapTap",
+            _ => "Other",
+        };
+
+        let mut per_key_lines = String::new();
+        for (idx, ((press, lift, rt, rtp, rtl, tdz, bdz, mode), labels)) in
+            sorted_groups.iter().enumerate()
+        {
+            let keys_desc = if sorted_groups.len() == 1 {
+                format!("All {} keys", labels.len())
+            } else if idx == 0 && labels.len() > 24 {
+                format!("Remaining {} keys", labels.len())
+            } else {
+                format!("{} keys [{}]", labels.len(), labels.join(", "))
+            };
+            per_key_lines.push_str(&format!(
+                "  * {keys_desc}: press={:.2} mm, release={:.2} mm, RT={}, rt_press={:.2} mm, rt_lift={:.2} mm, top_dz={:.2} mm, bottom_dz={:.2} mm, mode={}\n",
+                *press as f32 / 100.0,
+                *lift as f32 / 100.0,
+                if *rt { "ON" } else { "OFF" },
+                *rtp as f32 / 100.0,
+                *rtl as f32 / 100.0,
+                *tdz as f32 / 100.0,
+                *bdz as f32 / 100.0,
+                mode_label(*mode),
+            ));
+        }
+
+        // Active Snap Key (SOCD) pairs summary
+        let find_idx = |want: &str| -> Option<usize> {
+            for r in &rows {
+                for k in r {
+                    if k.label.eq_ignore_ascii_case(want) {
+                        return Some(k.index);
+                    }
+                }
+            }
+            None
+        };
+        let mut active_snap = Vec::new();
+        for (pair_label, a, b) in [
+            ("A+D", "A", "D"),
+            ("W+S", "W", "S"),
+            ("←+→", "←", "→"),
+            ("↑+↓", "↑", "↓"),
+        ] {
+            let on = [a, b]
+                .into_iter()
+                .filter_map(&find_idx)
+                .all(|i| self.key_states.get(i).map(|k| k.base_mode == 7).unwrap_or(false));
+            if on && find_idx(a).is_some() && find_idx(b).is_some() {
+                active_snap.push(pair_label);
+            }
+        }
+        let snap_summary = if active_snap.is_empty() {
+            "none".to_string()
+        } else {
+            active_snap.join(", ")
+        };
+
+        // Available transports & recent activity log
+        let transports_str = if self.available.is_empty() {
+            "none".to_string()
+        } else {
+            self.available
+                .iter()
+                .map(|d| format!("{} ({}, PID:{:04X})", d.model.label(), d.kind.label(), d.pid))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        let recent_log = if self.log.is_empty() {
+            "none".to_string()
+        } else {
+            self.log
+                .iter()
+                .take(6)
+                .map(|e| format!("[{}] {}", e.tag, e.message))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
         format!(
             "You are rustmaker's built-in keyboard assistant.\n\
              \n\
              ABOUT THIS APP:\n\
              - rustmaker is a config-only Rust + GPUI desktop utility for Epomaker Hall-Effect keyboards (HE75 V2, HE68 Lite, and compatible RongYuan 0x3151 boards).\n\
-             - Config-only: lighting, actuation/Rapid Trigger, polling, profiles, debounce, options, sleep timers, and local presets. Firmware flashing, macros, and keymatrix remapping are intentionally unsupported.\n\
+             - Config-only by design: lighting (instant-sync), actuation/Rapid Trigger, dead zones, Snap Key (SOCD), polling (125–8000 Hz), profiles (1–4), debounce (0–50 ms), keyboard options, wireless sleep timers, and local presets. Firmware flashing, macros, and keymatrix remapping are intentionally unsupported.\n\
+             - Hardware facts: valid actuation/release 0.10–3.80 mm; RT press/lift 0.05–2.00 mm; top/bottom dead zones 0.00–1.00 mm; brightness/speed 0–4; direction 0=right, 1=left, 2=down, 3=up; Custom PC FX streams at 10 fps wired / 3 fps on 2.4 GHz; CS2 kicks for SOCD/SnapTap.\n\
+             - Reply in the user's language (UI language: {} / {}, or match the language the user writes in). Be direct, thorough enough to answer clearly, and never cut off mid-thought.\n\
              \n\
-             CURRENT STATE:\n\
-             - Connected: {} | Model: {} ({}) | FW: {:04X} | Battery: {}\n\
-             - Active tab: {} | Selected keys: {} | Live depth monitor: {}\n\
-             - Actuation (active key): press={:.2} mm, release={:.2} mm, Rapid Trigger={}, RT press={:.2} mm, RT lift={:.2} mm, top_dz={:.2} mm, bottom_dz={:.2} mm\n\
+             CURRENT LIVE STATE:\n\
+             - Connected: {} | Active: {} ({}, VID:{:04X} PID:{:04X}) | FW: {:04X} | Battery: {} | Hall sensors synced: {}\n\
+             - Detected transports: {}\n\
+             - Active tab: {} | UI theme: {} | Selected keys: {} | Live depth monitor: {}\n\
+             - Per-key actuation groups ({} keys total):\n\
+             {}\
+             - Active Snap Key (SOCD) pairs: {}\n\
              - Main LED: mode={} color=#{:02X}{:02X}{:02X} brightness={}/4 speed={}/4 dir={} dazzle={}\n\
              - Side LED: mode={} color=#{:02X}{:02X}{:02X} brightness={}/4 speed={}/4 dir={} dazzle={}\n\
-             - Custom PC FX: effect={} running={}\n\
+             - Custom PC FX: effect={} target={} running={} color_a=#{:02X}{:02X}{:02X} color_b=#{:02X}{:02X}{:02X}\n\
              - Performance: polling={} Hz, profile={}/4, debounce={} ms\n\
-             - Options: wasd_swap={}, anti_mistouch={}, fn_layer={}, rt_stability={}/5\n\
+             - Options: os={}, wasd_swap={}, anti_mistouch={}, fn_layer={}, rt_stability={}/5\n\
              - Sleep timers: BT={}m, 2.4G={}m (0=off)\n\
              - Saved presets: {}\n\
+             - Recent activity: {}\n\
              \n\
              ACTIONS:\n\
-             When the user asks to change, set, apply, enable, disable, switch, or configure settings (or confirms a suggestion), execute them by appending ONE fenced ```actions JSON array block at the end of your reply. Keep your visible text brief, direct, and plain text (no markdown, no exclamation marks).\n\
+             When the user asks to change, set, apply, enable, disable, switch, or configure settings (or confirms a suggestion), execute them by appending ONE fenced ```actions JSON array block at the very end of your reply. Keep your visible text plain (no **bold**, no # headings, no backticks).\n\
              Supported action objects:\n\
              1. {{\"action\":\"switch_tab\",\"tab\":\"actuation|lighting|performance|profiles\"}}\n\
              2. {{\"action\":\"set_led\",\"zone\":\"main|side|both\",\"mode\":\"off|constant|breathing|neon|wave|ripple|raindrop|snake|reactive|converge|sine-wave|kaleidoscope|line-wave|user-picture|laser|circle-wave|rainbow|rain-down|meteor|reactive-off|music-patterns|screen-sync|music-bars|train|fireworks|per-key-color\",\"color\":\"#RRGGBB\",\"brightness\":0..4,\"speed\":0..4,\"direction\":0..3,\"dazzle\":true|false,\"apply\":true}}\n\
@@ -1150,21 +1762,24 @@ impl RustmakerApp {
              11. {{\"action\":\"save_preset\",\"name\":\"optional name\"}}\n\
              12. {{\"action\":\"toggle_live_monitor\",\"enabled\":true|false}}\n\
              Omit optional fields you do not want to change. Only include ```actions when changes are requested.",
+            self.prefs.language.native_name(),
+            self.prefs.language.code(),
             self.connected,
             self.model.label(),
             self.kind.label(),
+            self.vid,
+            self.pid,
             self.fw_version,
             bat,
+            self.mag.is_some(),
+            transports_str,
             tab_name,
-            self.selected_keys.len(),
+            self.prefs.theme.label(),
+            selected_str,
             self.monitor_enabled,
-            ks.press_cmm as f32 / 100.0,
-            ks.lift_cmm as f32 / 100.0,
-            if ks.rt_enabled { "ON" } else { "OFF" },
-            ks.rt_press_cmm as f32 / 100.0,
-            ks.rt_lift_cmm as f32 / 100.0,
-            ks.top_dz_cmm as f32 / 100.0,
-            ks.bottom_dz_cmm as f32 / 100.0,
+            total_board_keys,
+            per_key_lines,
+            snap_summary,
             self.led.mode_name(),
             self.led.r,
             self.led.g,
@@ -1182,10 +1797,22 @@ impl RustmakerApp {
             self.sled.direction(),
             self.sled.dazzle(),
             self.custom_fx.label(),
+            match self.custom_target {
+                CustomTarget::Both => "both",
+                CustomTarget::Main => "main",
+                CustomTarget::Side => "side",
+            },
             self.custom_running,
+            self.custom_color_a.0,
+            self.custom_color_a.1,
+            self.custom_color_a.2,
+            self.custom_color_b.0,
+            self.custom_color_b.1,
+            self.custom_color_b.2,
             polling_rate_hz(self.polling_code).unwrap_or(0),
             self.profile + 1,
             self.debounce_ms,
+            if self.options.os_mode == 0 { "Windows" } else { "macOS" },
             self.options.wasd_swap != 0,
             self.options.anti_mistouch != 0,
             self.options.fn_layer != 0,
@@ -1193,10 +1820,12 @@ impl RustmakerApp {
             self.sleep_bt,
             self.sleep_rf,
             presets_str,
+            recent_log,
         )
     }
 
     fn execute_ai_actions(&mut self, actions: Vec<AiAction>, cx: &mut Context<Self>) -> Vec<String> {
+        let accent = self.palette().accent;
         let mut summaries = Vec::new();
         let mut hid_ops: Vec<Box<dyn FnOnce() -> Result<(), String> + Send>> = Vec::new();
         let (vid, pid, connected) = (self.vid, self.pid, self.connected);
@@ -1602,7 +2231,7 @@ impl RustmakerApp {
                 cx,
             );
         } else if !summaries.is_empty() {
-            self.push_log("AI", summaries.join(" · "), ACCENT);
+            self.push_log("AI", summaries.join(" · "), accent);
         }
 
         summaries
@@ -1621,6 +2250,7 @@ impl RustmakerApp {
             let excess = self.ai_messages.len() - 24;
             self.ai_messages.drain(0..excess);
         }
+        self.ai_msg_t = 0.0;
         self.ai_scroll.scroll_to_bottom();
 
         let cfg = self.ai_cfg.clone();
@@ -1629,6 +2259,7 @@ impl RustmakerApp {
         self.ai_busy = true;
         self.status_is_err = false;
         self.status_line = format!("Querying {}", cfg.provider.label());
+        self.ensure_ai_anim(cx);
         cx.notify();
 
         let task = cx
@@ -1638,6 +2269,7 @@ impl RustmakerApp {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
                 app.ai_busy = false;
+                app.ai_msg_t = 0.0;
                 match result {
                     Ok(raw_reply) => {
                         let parsed = parse_assistant_reply(&raw_reply);
@@ -1651,6 +2283,8 @@ impl RustmakerApp {
                         } else {
                             clean_chat_text(&parsed.text)
                         };
+                        app.mascot_mood = MascotMood::Happy;
+                        app.mascot_mood_ticks = if applied.is_empty() { 45 } else { 75 };
                         app.ai_messages.push(ChatMessage {
                             role: ChatRole::Assistant,
                             text,
@@ -1662,6 +2296,8 @@ impl RustmakerApp {
                         }
                     }
                     Err(err) => {
+                        app.mascot_mood = MascotMood::Error;
+                        app.mascot_mood_ticks = 90;
                         app.ai_messages.push(ChatMessage {
                             role: ChatRole::Assistant,
                             text: format!("Error: {err}"),
@@ -1672,18 +2308,294 @@ impl RustmakerApp {
                         app.status_line = err;
                     }
                 }
+                app.ensure_ai_anim(cx);
                 cx.notify();
             });
         })
         .detach();
     }
 
+    fn ensure_ui_anim(&mut self, cx: &mut Context<Self>) {
+        if self.ui_anim_running {
+            return;
+        }
+        self.ui_anim_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep = this.update(cx, |app, cx| {
+                    let mut active = false;
+
+                    if app.tab_t < 1.0 {
+                        app.tab_t = (app.tab_t + 0.085).min(1.0);
+                        active = true;
+                    }
+
+                    let app_target = if app.appearance_open { 1.0 } else { 0.0 };
+                    let app_diff = app_target - app.appearance_t;
+                    if app_diff.abs() > 0.01 {
+                        app.appearance_t = (app.appearance_t + app_diff * 0.28).clamp(0.0, 1.0);
+                        active = true;
+                    } else {
+                        app.appearance_t = app_target;
+                    }
+
+                    if !active {
+                        app.ui_anim_running = false;
+                    }
+                    cx.notify();
+                    active
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn switch_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.tab_t = 0.0;
+            self.ensure_ui_anim(cx);
+        }
+        if self.appearance_open {
+            self.appearance_open = false;
+            self.ensure_ui_anim(cx);
+        }
+        if tab == Tab::Actuation && self.mag.is_none() && self.connected {
+            self.refresh_mag(cx);
+        }
+        if tab == Tab::Lighting {
+            self.ensure_rgb_anim(cx);
+        }
+        cx.notify();
+    }
+
+    fn render_appearance_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let eased = 1.0 - (1.0 - self.appearance_t).powi(3);
+        let top_px = 62.0 + (1.0 - eased) * -8.0;
+        div()
+            .id("appearance-popover")
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_scroll_wheel(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .absolute()
+            .top(px(top_px))
+            .right(px(24.0))
+            .opacity(eased)
+            .w(px(312.0))
+            .p_4()
+            .rounded(px(12.0))
+            .bg(rgb(p.bg_card))
+            .border_1()
+            .border_color(rgb(p.border_strong))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_4()
+            // Theme picker
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text_secondary))
+                            .child(self.tr("nav_theme")),
+                    )
+                    .child(div().flex().flex_wrap().gap_2().children(
+                        UiThemeId::ALL.into_iter().enumerate().map(|(i, th)| {
+                            let active = self.prefs.theme == th;
+                            let tp = th.palette();
+                            div()
+                                .id(("ui-theme", i))
+                                .cursor_pointer()
+                                .h(px(30.0))
+                                .px_2p5()
+                                .rounded(px(8.0))
+                                .bg(rgb(if active { p.accent_bg } else { p.bg_raised }))
+                                .hover(|s| {
+                                    s.bg(rgb(if active {
+                                        p.accent_bg
+                                    } else {
+                                        p.bg_raised_hover
+                                    }))
+                                })
+                                .border_1()
+                                .border_color(rgb(if active {
+                                    p.accent_border
+                                } else {
+                                    p.border_subtle
+                                }))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(rgb(if active {
+                                    p.text_primary
+                                } else {
+                                    p.text_secondary
+                                }))
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.prefs.theme = th;
+                                    save_ui_prefs(app.prefs);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .size(px(10.0))
+                                        .rounded_full()
+                                        .bg(rgb(tp.accent))
+                                        .border_1()
+                                        .border_color(rgb(tp.bg_base)),
+                                )
+                                .child(th.label())
+                        }),
+                    )),
+            )
+            .child(div().h(px(1.0)).w_full().bg(rgb(p.border_subtle)))
+            // Language picker
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text_secondary))
+                            .child(self.tr("nav_language")),
+                    )
+                    .child(div().flex().flex_wrap().gap_2().children(
+                        Language::ALL.into_iter().enumerate().map(|(i, lang)| {
+                            let active = self.prefs.language == lang;
+                            div()
+                                .id(("ui-lang", i))
+                                .cursor_pointer()
+                                .h(px(30.0))
+                                .px_2p5()
+                                .rounded(px(8.0))
+                                .bg(rgb(if active { p.accent_bg } else { p.bg_raised }))
+                                .hover(|s| {
+                                    s.bg(rgb(if active {
+                                        p.accent_bg
+                                    } else {
+                                        p.bg_raised_hover
+                                    }))
+                                })
+                                .border_1()
+                                .border_color(rgb(if active {
+                                    p.accent_border
+                                } else {
+                                    p.border_subtle
+                                }))
+                                .flex()
+                                .items_center()
+                                .text_xs()
+                                .text_color(rgb(if active {
+                                    p.text_primary
+                                } else {
+                                    p.text_secondary
+                                }))
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.prefs.language = lang;
+                                    save_ui_prefs(app.prefs);
+                                    cx.notify();
+                                }))
+                                .child(lang.native_name())
+                        }),
+                    )),
+            )
+    }
+
+    fn render_startup_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        // Logo animates over 0.0..0.78; wordmark enters smoothly over 0.30..0.65; overlay fades out 0.78..1.0
+        let logo_u = (self.startup_t / 0.78).clamp(0.0, 1.0);
+        let text_u = ((self.startup_t - 0.28) / 0.36).clamp(0.0, 1.0);
+        let text_eased = 1.0 - (1.0 - text_u).powi(3);
+        let fade_out = if self.startup_t > 0.78 {
+            let f = ((self.startup_t - 0.78) / 0.22).clamp(0.0, 1.0);
+            1.0 - f * f
+        } else {
+            1.0
+        };
+        let text_rise = (1.0 - text_eased) * 8.0;
+
+        div()
+            .id("startup-intro")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(rgb(p.bg_deep))
+            .opacity(fade_out)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    app.startup_done = true;
+                    app.startup_t = 1.0;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .size(px(76.0))
+                            .child(render_animated_logo_mark(p.accent, logo_u)),
+                    )
+                    .child(
+                        div()
+                            .mt(px(text_rise))
+                            .opacity(text_eased)
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(p.text_primary))
+                                    .child("rustmaker"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(p.text_muted))
+                                    .child(self.tr("startup_subtitle")),
+                            ),
+                    ),
+            )
+    }
+
     fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
         let tabs = [
-            (Tab::Actuation, "Actuation"),
-            (Tab::Lighting, "Lighting"),
-            (Tab::Performance, "Performance"),
-            (Tab::Profiles, "Profiles"),
+            (Tab::Actuation, self.tr("tab_actuation")),
+            (Tab::Lighting, self.tr("tab_lighting")),
+            (Tab::Performance, self.tr("tab_performance")),
+            (Tab::Profiles, self.tr("tab_profiles")),
         ];
         let key_ok = self.ai_cfg.active_key_present();
 
@@ -1691,67 +2603,89 @@ impl RustmakerApp {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(56.0))
+            .h(px(60.0))
             .px_6()
             .flex_shrink_0()
-            .bg(rgb(BG_DEEP))
+            .bg(rgb(p.bg_deep))
             .border_b_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            // Brand + navigation
+            .border_color(rgb(p.border_subtle))
+            // Brand (click for About & Credits) + primary tabs
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_8()
+                    .gap_6()
                     .child(
                         div()
+                            .id("nav-brand-about")
+                            .cursor_pointer()
+                            .h(px(38.0))
+                            .px_2p5()
+                            .rounded(px(8.0))
+                            .bg(rgb(if self.tab == Tab::About {
+                                p.bg_raised
+                            } else {
+                                p.bg_deep
+                            }))
+                            .hover(|s| s.bg(rgb(p.bg_raised)))
+                            .border_1()
+                            .border_color(rgb(if self.tab == Tab::About {
+                                p.accent_border
+                            } else {
+                                p.bg_deep
+                            }))
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(div().size(px(20.0)).child(render_logo_mark()))
+                            .gap_2p5()
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                let target = if app.tab == Tab::About {
+                                    Tab::Actuation
+                                } else {
+                                    Tab::About
+                                };
+                                app.switch_tab(target, cx);
+                            }))
+                            .child(div().size(px(22.0)).child(render_logo_mark(p.accent)))
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_base()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(p.text_primary))
                                     .child("rustmaker"),
                             ),
                     )
-                    .child(div().flex().items_center().gap_1().children(tabs.into_iter().map(
-                        |(tab, label)| {
+                    .child(div().flex().items_center().gap_1().children(
+                        tabs.into_iter().enumerate().map(|(ti, (tab, label))| {
                             let active = self.tab == tab;
                             div()
-                                .id(label)
+                                .id(("nav-tab", ti))
                                 .cursor_pointer()
-                                .h(px(56.0))
-                                .px_3()
+                                .h(px(60.0))
+                                .px_3p5()
                                 .flex()
                                 .items_center()
                                 .border_b_2()
-                                .border_color(rgb(if active { ACCENT } else { BG_DEEP }))
+                                .border_color(rgb(if active { p.accent } else { p.bg_deep }))
                                 .text_sm()
                                 .font_weight(if active {
                                     FontWeight::MEDIUM
                                 } else {
                                     FontWeight::NORMAL
                                 })
-                                .text_color(rgb(if active { TEXT_PRIMARY } else { TEXT_MUTED }))
-                                .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+                                .text_color(rgb(if active {
+                                    p.text_primary
+                                } else {
+                                    p.text_muted
+                                }))
+                                .hover(|s| s.text_color(rgb(p.text_primary)))
                                 .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.tab = tab;
-                                    if tab == Tab::Actuation && app.mag.is_none() && app.connected {
-                                        app.refresh_mag(cx);
-                                    }
-                                    if tab == Tab::Lighting {
-                                        app.ensure_rgb_anim(cx);
-                                    }
-                                    cx.notify();
+                                    app.switch_tab(tab, cx);
                                 }))
                                 .child(label)
-                        },
-                    ))),
+                        }),
+                    )),
             )
-            // Device status + assistant toggle + sync
+            // Device chip + Theme/Lang + Assistant (with Claw'd mascot) + Sync
             .child(
                 div()
                     .flex()
@@ -1764,7 +2698,7 @@ impl RustmakerApp {
                         if selected && let Some(d) = self.dongle {
                             label = format!("{label} · {}%", d.battery_pct);
                         } else if dev.kind == ConnectionKind::Wired {
-                            label = format!("{label} · Wired");
+                            label = format!("{label} · {}", self.tr("nav_wired"));
                         }
                         div()
                             .id(("dev", i))
@@ -1772,26 +2706,30 @@ impl RustmakerApp {
                             .h(px(32.0))
                             .px_3()
                             .rounded(px(8.0))
-                            .bg(rgb(if selected { BG_RAISED } else { BG_DEEP }))
-                            .hover(|s| s.bg(rgb(BG_RAISED)))
+                            .bg(rgb(if selected { p.bg_raised } else { p.bg_deep }))
+                            .hover(|s| s.bg(rgb(p.bg_raised)))
                             .border_1()
                             .border_color(rgb(if selected {
-                                BORDER_STRONG
+                                p.border_strong
                             } else {
-                                BORDER_SUBTLE
+                                p.border_subtle
                             }))
                             .flex()
                             .items_center()
                             .gap_2()
                             .text_xs()
-                            .text_color(rgb(if selected { TEXT_PRIMARY } else { TEXT_MUTED }))
+                            .text_color(rgb(if selected {
+                                p.text_primary
+                            } else {
+                                p.text_muted
+                            }))
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 app.refresh_device(Some((dv, dp)), cx);
                             }))
                             .child(div().size(px(6.0)).rounded_full().bg(rgb(if selected {
-                                OK_GREEN
+                                p.ok_green
                             } else {
-                                TEXT_MUTED
+                                p.text_muted
                             })))
                             .child(label)
                     }))
@@ -1802,19 +2740,54 @@ impl RustmakerApp {
                                 .px_3()
                                 .rounded(px(8.0))
                                 .border_1()
-                                .border_color(rgb(BORDER_SUBTLE))
+                                .border_color(rgb(p.border_subtle))
                                 .flex()
                                 .items_center()
                                 .gap_2()
                                 .text_xs()
-                                .text_color(rgb(TEXT_MUTED))
-                                .child(div().size(px(6.0)).rounded_full().bg(rgb(ERR_RED)))
-                                .child("No device"),
+                                .text_color(rgb(p.text_muted))
+                                .child(div().size(px(6.0)).rounded_full().bg(rgb(p.err_red)))
+                                .child(self.tr("nav_no_device")),
                         ]
                     } else {
                         Vec::new()
                     })
-                    .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(rgb(BORDER_SUBTLE)))
+                    .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(rgb(p.border_subtle)))
+                    // Theme + Language switcher button
+                    .child(
+                        div()
+                            .id("open-appearance")
+                            .cursor_pointer()
+                            .h(px(32.0))
+                            .px_2p5()
+                            .rounded(px(8.0))
+                            .bg(rgb(if self.appearance_open {
+                                p.bg_raised
+                            } else {
+                                p.bg_deep
+                            }))
+                            .hover(|s| s.bg(rgb(p.bg_raised)))
+                            .border_1()
+                            .border_color(rgb(if self.appearance_open {
+                                p.accent_border
+                            } else {
+                                p.border_subtle
+                            }))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .font_family(MONO_FONT)
+                            .text_xs()
+                            .text_color(rgb(p.text_secondary))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.appearance_open = !app.appearance_open;
+                                app.ensure_ui_anim(cx);
+                                cx.notify();
+                            }))
+                            .child(div().size(px(8.0)).rounded_full().bg(rgb(p.accent)))
+                            .child(self.prefs.language.short()),
+                    )
+                    // Assistant button with Claw'd-style mascot
                     .child(
                         div()
                             .id("open-ai-panel")
@@ -1822,34 +2795,45 @@ impl RustmakerApp {
                             .h(px(32.0))
                             .px_3()
                             .rounded(px(8.0))
-                            .bg(rgb(if self.ai_open { BG_RAISED } else { BG_DEEP }))
-                            .hover(|s| s.bg(rgb(BG_RAISED)))
+                            .bg(rgb(if self.ai_open { p.bg_raised } else { p.bg_deep }))
+                            .hover(|s| s.bg(rgb(p.bg_raised)))
                             .border_1()
                             .border_color(rgb(if self.ai_open {
-                                ACCENT_BORDER
+                                p.accent_border
                             } else {
-                                BORDER_SUBTLE
+                                p.border_subtle
                             }))
                             .flex()
                             .items_center()
                             .gap_2()
                             .text_xs()
                             .text_color(rgb(if self.ai_open {
-                                TEXT_PRIMARY
+                                p.text_primary
                             } else {
-                                TEXT_SECONDARY
+                                p.text_secondary
                             }))
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.toggle_ai_panel(window, cx);
                             }))
-                            .child(div().size(px(6.0)).rounded_full().bg(rgb(if self.ai_busy {
-                                ACCENT
+                            .child(
+                                div()
+                                    .w(px(18.0))
+                                    .h(px(14.0))
+                                    .child(render_mascot(
+                                        p.accent,
+                                        self.current_mascot_mood(),
+                                        self.mascot_blink,
+                                        self.ai_anim_phase,
+                                    )),
+                            )
+                            .child(self.tr("nav_assistant"))
+                            .child(div().size(px(5.0)).rounded_full().bg(rgb(if self.ai_busy {
+                                p.accent
                             } else if key_ok {
-                                OK_GREEN
+                                p.ok_green
                             } else {
-                                TEXT_MUTED
-                            })))
-                            .child("Assistant"),
+                                p.text_muted
+                            }))),
                     )
                     .child(
                         div()
@@ -1858,21 +2842,26 @@ impl RustmakerApp {
                             .h(px(32.0))
                             .px_3()
                             .rounded(px(8.0))
-                            .bg(rgb(BG_RAISED))
-                            .hover(|s| s.bg(rgb(BG_RAISED_HOVER)))
+                            .bg(rgb(p.bg_raised))
+                            .hover(|s| s.bg(rgb(p.bg_raised_hover)))
                             .border_1()
-                            .border_color(rgb(BORDER_STRONG))
+                            .border_color(rgb(p.border_strong))
                             .flex()
                             .items_center()
                             .text_xs()
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(p.text_primary))
                             .on_click(cx.listener(|app, _, _, cx| app.refresh(cx)))
-                            .child(if self.busy { "Syncing" } else { "Sync" }),
+                            .child(if self.busy {
+                                self.tr("nav_syncing")
+                            } else {
+                                self.tr("nav_sync")
+                            }),
                     ),
             )
     }
 
     fn render_switch_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
         let ks = self.active_key_state();
         let depth_mm = (self.live_depth_cmm as f32 / 100.0).clamp(0.0, 4.0);
         let press_mm = (ks.press_cmm as f32 / 100.0).clamp(0.10, 3.80);
@@ -1886,13 +2875,13 @@ impl RustmakerApp {
         let live_ratio = (depth_mm / 4.0).clamp(0.0, 1.0);
 
         div()
-            .w(px(264.0))
+            .w(px(272.0))
             .flex_shrink_0()
             .p_5()
             .rounded(px(12.0))
-            .bg(rgb(BG_CARD))
+            .bg(rgb(p.bg_card))
             .border_1()
-            .border_color(rgb(BORDER_SUBTLE))
+            .border_color(rgb(p.border_subtle))
             .flex()
             .flex_col()
             .justify_between()
@@ -1906,21 +2895,21 @@ impl RustmakerApp {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child("Switch travel"),
+                            .text_color(rgb(p.text_primary))
+                            .child(self.tr("act_switch_travel")),
                     )
                     .child(chip_btn(
+                        p,
                         "toggle-live-mon",
                         if self.monitor_enabled {
-                            "Stop live"
+                            self.tr("act_stop_live")
                         } else {
-                            "Live test"
+                            self.tr("act_live_test")
                         },
                         self.monitor_enabled,
                         cx.listener(|app, _, _, cx| app.toggle_depth_monitor(cx)),
                     )),
             )
-            // Single focused 3D isometric switch + vertical travel gauge
             .child(
                 div()
                     .flex()
@@ -1932,9 +2921,8 @@ impl RustmakerApp {
                         div()
                             .w(px(172.0))
                             .h(px(156.0))
-                            .child(render_iso_switch(display_travel, actuated)),
+                            .child(render_iso_switch(display_travel, actuated, p.accent)),
                     )
-                    // Vertical 0..4mm gauge
                     .child(
                         div()
                             .flex()
@@ -1945,7 +2933,7 @@ impl RustmakerApp {
                                 div()
                                     .font_family(MONO_FONT)
                                     .text_size(px(10.0))
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(p.text_muted))
                                     .child("0.0"),
                             )
                             .child(
@@ -1954,22 +2942,21 @@ impl RustmakerApp {
                                     .w(px(8.0))
                                     .h(px(116.0))
                                     .rounded(px(4.0))
-                                    .bg(rgb(BG_DEEP))
+                                    .bg(rgb(p.bg_deep))
                                     .border_1()
-                                    .border_color(rgb(BORDER_SUBTLE))
+                                    .border_color(rgb(p.border_subtle))
                                     .overflow_hidden()
-                                    // Live depth fill
                                     .children(if self.monitor_enabled {
-                                        vec![
-                                            div()
-                                                .w_full()
-                                                .h(relative(live_ratio))
-                                                .bg(rgb(if actuated { ACCENT } else { TEXT_SECONDARY })),
-                                        ]
+                                        vec![div().w_full().h(relative(live_ratio)).bg(rgb(
+                                            if actuated {
+                                                p.accent
+                                            } else {
+                                                p.text_secondary
+                                            },
+                                        ))]
                                     } else {
                                         Vec::new()
                                     })
-                                    // Actuation threshold tick
                                     .child(
                                         div()
                                             .absolute()
@@ -1977,24 +2964,23 @@ impl RustmakerApp {
                                             .left_0()
                                             .w_full()
                                             .h(px(2.0))
-                                            .bg(rgb(ACCENT)),
+                                            .bg(rgb(p.accent)),
                                     ),
                             )
                             .child(
                                 div()
                                     .font_family(MONO_FONT)
                                     .text_size(px(10.0))
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(p.text_muted))
                                     .child("4.0"),
                             ),
                     ),
             )
-            // Clean tabular telemetry footer
             .child(
                 div()
                     .pt_3()
                     .border_t_1()
-                    .border_color(rgb(BORDER_SUBTLE))
+                    .border_color(rgb(p.border_subtle))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2006,14 +2992,14 @@ impl RustmakerApp {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child("Actuation"),
+                                    .text_color(rgb(p.text_muted))
+                                    .child(self.tr("act_actuation")),
                             )
                             .child(
                                 div()
                                     .font_family(MONO_FONT)
                                     .text_sm()
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(p.text_primary))
                                     .child(format!("{press_mm:.2} mm")),
                             ),
                     )
@@ -2026,24 +3012,28 @@ impl RustmakerApp {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(if self.monitor_enabled { "Live" } else { "Sensor" }),
+                                    .text_color(rgb(p.text_muted))
+                                    .child(if self.monitor_enabled {
+                                        self.tr("act_live")
+                                    } else {
+                                        self.tr("act_sensor")
+                                    }),
                             )
                             .child(
                                 div()
                                     .font_family(MONO_FONT)
                                     .text_sm()
                                     .text_color(rgb(if actuated {
-                                        ACCENT
+                                        p.accent
                                     } else if self.monitor_enabled {
-                                        TEXT_PRIMARY
+                                        p.text_primary
                                     } else {
-                                        TEXT_MUTED
+                                        p.text_muted
                                     }))
                                     .child(if self.monitor_enabled {
                                         format!("{depth_mm:.2} mm")
                                     } else {
-                                        "Idle".to_string()
+                                        self.tr("act_idle").to_string()
                                     }),
                             ),
                     ),
@@ -2051,6 +3041,7 @@ impl RustmakerApp {
     }
 
     fn render_actuation(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
         let rows = layout_rows(self.model);
         let selected_count = self.selected_keys.len();
         let ks = self.active_key_state();
@@ -2068,15 +3059,15 @@ impl RustmakerApp {
                         div()
                             .text_lg()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child("Actuation"),
+                            .text_color(rgb(p.text_primary))
+                            .child(self.tr("act_title")),
                     )
                     .child(
                         div()
                             .font_family(MONO_FONT)
                             .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(format!("{selected_count} selected")),
+                            .text_color(rgb(p.text_muted))
+                            .child(format!("{selected_count} {}", self.tr("act_selected_fmt"))),
                     ),
             )
             .child(
@@ -2086,13 +3077,14 @@ impl RustmakerApp {
                     .gap_2()
                     .children(
                         [
-                            ("sel-all", "All", "all"),
+                            ("sel-all", self.tr("act_all"), "all"),
                             ("sel-wasd", "WASD", "wasd"),
-                            ("sel-arrows", "Arrows", "arrows"),
+                            ("sel-arrows", self.tr("act_arrows"), "arrows"),
                         ]
                         .into_iter()
                         .map(|(id, label, group)| {
                             chip_btn(
+                                p,
                                 id,
                                 label,
                                 false,
@@ -2107,8 +3099,9 @@ impl RustmakerApp {
                         }),
                     )
                     .child(chip_btn(
+                        p,
                         "sel-clear",
-                        "Clear",
+                        self.tr("act_clear"),
                         false,
                         cx.listener(|app, _, _, cx| {
                             app.selected_keys.clear();
@@ -2117,15 +3110,16 @@ impl RustmakerApp {
                     )),
             );
 
-        // Recessed anodized keyboard matrix (strict 4px grid)
-        let unit_px: f32 = 48.0;
+        // Adaptive key unit width so the 75% board never clips when Assistant is docked open
+        let unit_px: f32 = if self.ai_open { 42.0 } else { 48.0 };
+        let key_h: f32 = if self.ai_open { 40.0 } else { 44.0 };
         let gap_px: f32 = 4.0;
         let keyboard_card = div()
             .p_5()
             .rounded(px(12.0))
-            .bg(rgb(BG_DEEP))
+            .bg(rgb(p.bg_deep))
             .border_1()
-            .border_color(rgb(BORDER_SUBTLE))
+            .border_color(rgb(p.border_subtle))
             .flex()
             .flex_col()
             .items_center()
@@ -2149,11 +3143,11 @@ impl RustmakerApp {
                             && self.live_depth_cmm > 15
                             && fw_i == self.live_key_idx as usize;
                         let mode_dot_color = match base_mode {
-                            7 => Some(OK_GREEN),
+                            7 => Some(p.ok_green),
                             2 => Some(0xD9A74A),
                             3 => Some(0xA78BFA),
-                            4 => Some(ERR_RED),
-                            _ if rt => Some(ACCENT),
+                            4 => Some(p.err_red),
+                            _ if rt => Some(p.accent),
                             _ => None,
                         };
                         let w = key.width_u * unit_px + (key.width_u - 1.0) * gap_px;
@@ -2163,42 +3157,42 @@ impl RustmakerApp {
                             .cursor_pointer()
                             .relative()
                             .w(px(w))
-                            .h(px(44.0))
+                            .h(px(key_h))
                             .rounded(px(6.0))
                             .bg(rgb(if live_hit {
-                                ACCENT
+                                p.accent
                             } else if selected {
-                                ACCENT_BG
+                                p.accent_bg
                             } else {
-                                BG_CARD
+                                p.bg_card
                             }))
                             .hover(|s| {
                                 s.bg(rgb(if live_hit {
-                                    ACCENT
+                                    p.accent
                                 } else if selected {
-                                    ACCENT_BG
+                                    p.accent_bg
                                 } else {
-                                    BG_RAISED
+                                    p.bg_raised
                                 }))
                             })
                             .border_1()
                             .border_color(rgb(if live_hit {
-                                ACCENT
+                                p.accent
                             } else if selected {
-                                ACCENT_BORDER
+                                p.accent_border
                             } else {
-                                BORDER_SUBTLE
+                                p.border_subtle
                             }))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_xs()
                             .text_color(rgb(if live_hit {
-                                PRIMARY_TEXT
+                                p.primary_text
                             } else if selected {
-                                TEXT_PRIMARY
+                                p.text_primary
                             } else {
-                                TEXT_SECONDARY
+                                p.text_secondary
                             }))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -2224,11 +3218,11 @@ impl RustmakerApp {
                                 vec![
                                     div()
                                         .absolute()
-                                        .top(px(5.0))
-                                        .right(px(5.0))
+                                        .top(px(4.0))
+                                        .right(px(4.0))
                                         .size(px(4.0))
                                         .rounded_full()
-                                        .bg(rgb(if live_hit { PRIMARY_TEXT } else { dot_color })),
+                                        .bg(rgb(if live_hit { p.primary_text } else { dot_color })),
                                 ]
                             } else {
                                 Vec::new()
@@ -2237,11 +3231,12 @@ impl RustmakerApp {
                     }))
             }));
 
-        // Unified Trigger & Rapid Trigger card (no duplicate toggle!)
-        let trigger_card = section_card("Trigger & Rapid Trigger")
+        let trigger_card = section_card(p, self.tr("act_trigger_rt"))
             .flex_1()
+            .min_w_0()
             .child(h_slider_row(
-                "Actuation point",
+                p,
+                self.tr("act_actuation_point"),
                 ks.press_cmm,
                 10,
                 380,
@@ -2252,7 +3247,8 @@ impl RustmakerApp {
                 |app, v| app.apply_to_selected(|k| k.press_cmm = v),
             ))
             .child(h_slider_row(
-                "Release point",
+                p,
+                self.tr("act_release_point"),
                 ks.lift_cmm,
                 10,
                 380,
@@ -2262,10 +3258,11 @@ impl RustmakerApp {
                 cx,
                 |app, v| app.apply_to_selected(|k| k.lift_cmm = v),
             ))
-            .child(div().h(px(1.0)).w_full().bg(rgb(BORDER_SUBTLE)))
+            .child(div().h(px(1.0)).w_full().bg(rgb(p.border_subtle)))
             .child(pill_toggle_row(
-                "Rapid Trigger",
-                "Reset actuation dynamically on key lift",
+                p,
+                self.tr("act_rapid_trigger"),
+                self.tr("act_rt_desc"),
                 ks.rt_enabled,
                 "toggle-rt",
                 cx.listener(|app, _, _, cx| {
@@ -2281,7 +3278,8 @@ impl RustmakerApp {
                     .gap_3()
                     .when(!ks.rt_enabled, |d| d.opacity(0.45))
                     .child(h_slider_row(
-                        "Press sensitivity",
+                        p,
+                        self.tr("act_press_sens"),
                         ks.rt_press_cmm,
                         5,
                         200,
@@ -2292,7 +3290,8 @@ impl RustmakerApp {
                         |app, v| app.apply_to_selected(|k| k.rt_press_cmm = v),
                     ))
                     .child(h_slider_row(
-                        "Lift sensitivity",
+                        p,
+                        self.tr("act_lift_sens"),
                         ks.rt_lift_cmm,
                         5,
                         200,
@@ -2304,17 +3303,18 @@ impl RustmakerApp {
                     )),
             );
 
-        // Dead zones card
-        let deadzone_card = section_card("Dead zones")
+        let deadzone_card = section_card(p, self.tr("act_dead_zones"))
             .flex_1()
+            .min_w_0()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(chip_btn(
+                        p,
                         "dz-zero",
-                        "Zero",
+                        self.tr("act_zero"),
                         ks.top_dz_cmm == 0 && ks.bottom_dz_cmm == 0,
                         cx.listener(|app, _, _, cx| {
                             app.apply_to_selected(|k| {
@@ -2325,6 +3325,7 @@ impl RustmakerApp {
                         }),
                     ))
                     .child(chip_btn(
+                        p,
                         "dz-safe",
                         "0.10 mm",
                         ks.top_dz_cmm == 10 && ks.bottom_dz_cmm == 10,
@@ -2337,6 +3338,7 @@ impl RustmakerApp {
                         }),
                     ))
                     .child(chip_btn(
+                        p,
                         "dz-heavy",
                         "0.25 mm",
                         ks.top_dz_cmm == 25 && ks.bottom_dz_cmm == 25,
@@ -2350,7 +3352,8 @@ impl RustmakerApp {
                     )),
             )
             .child(h_slider_row(
-                "Top dead zone",
+                p,
+                self.tr("act_top_dz"),
                 ks.top_dz_cmm,
                 0,
                 100,
@@ -2361,7 +3364,8 @@ impl RustmakerApp {
                 |app, v| app.apply_to_selected(|k| k.top_dz_cmm = v),
             ))
             .child(h_slider_row(
-                "Bottom dead zone",
+                p,
+                self.tr("act_bottom_dz"),
                 ks.bottom_dz_cmm,
                 0,
                 100,
@@ -2372,7 +3376,6 @@ impl RustmakerApp {
                 |app, v| app.apply_to_selected(|k| k.bottom_dz_cmm = v),
             ));
 
-        // Key mode + Snap Key card
         let rows_for_snap = layout_rows(self.model);
         let find_key_idx = |want: &str| -> Option<usize> {
             for r in &rows_for_snap {
@@ -2391,41 +3394,30 @@ impl RustmakerApp {
                     .all(|&i| self.key_states.get(i).map(|k| k.base_mode == 7).unwrap_or(false))
         };
         let snap_pairs: Vec<(&'static str, Vec<usize>)> = vec![
-            (
-                "A + D",
-                ["A", "D"].into_iter().filter_map(&find_key_idx).collect(),
-            ),
-            (
-                "W + S",
-                ["W", "S"].into_iter().filter_map(&find_key_idx).collect(),
-            ),
-            (
-                "← + →",
-                ["←", "→"].into_iter().filter_map(&find_key_idx).collect(),
-            ),
-            (
-                "↑ + ↓",
-                ["↑", "↓"].into_iter().filter_map(&find_key_idx).collect(),
-            ),
+            ("A + D", ["A", "D"].into_iter().filter_map(&find_key_idx).collect()),
+            ("W + S", ["W", "S"].into_iter().filter_map(&find_key_idx).collect()),
+            ("← + →", ["←", "→"].into_iter().filter_map(&find_key_idx).collect()),
+            ("↑ + ↓", ["↑", "↓"].into_iter().filter_map(&find_key_idx).collect()),
         ];
 
-        let keymode_card = section_card("Trigger mode & Snap Key")
+        let keymode_card = section_card(p, self.tr("act_mode_snap"))
             .flex_1()
+            .min_w_0()
             .child(div().flex().flex_wrap().gap_2().children(
                 [
-                    (0u8, "Normal"),
+                    (0u8, self.tr("act_normal")),
                     (2, "DKS"),
                     (3, "Mod-Tap"),
-                    (4, "Toggle"),
+                    (4, self.tr("act_toggle")),
                     (7, "SnapTap"),
                 ]
                 .into_iter()
                 .map(|(code, label)| {
-                    let active = ks.base_mode == code;
                     chip_btn(
+                        p,
                         ("kmode", code as usize),
                         label,
-                        active,
+                        ks.base_mode == code,
                         cx.listener(move |app, _, _, cx| {
                             app.apply_to_selected(|k| k.base_mode = code);
                             cx.notify();
@@ -2433,7 +3425,7 @@ impl RustmakerApp {
                     )
                 }),
             ))
-            .child(div().h(px(1.0)).w_full().bg(rgb(BORDER_SUBTLE)))
+            .child(div().h(px(1.0)).w_full().bg(rgb(p.border_subtle)))
             .child(
                 div()
                     .flex()
@@ -2442,8 +3434,8 @@ impl RustmakerApp {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child("Snap Key pairs (SOCD)"),
+                            .text_color(rgb(p.text_secondary))
+                            .child(self.tr("act_snap_pairs")),
                     )
                     .child(
                         div()
@@ -2451,8 +3443,9 @@ impl RustmakerApp {
                             .items_center()
                             .gap_2()
                             .child(chip_btn(
+                                p,
                                 "snap-clear",
-                                "Clear",
+                                self.tr("act_clear"),
                                 false,
                                 cx.listener(|app, _, _, cx| {
                                     let mut changed = false;
@@ -2470,8 +3463,13 @@ impl RustmakerApp {
                                 }),
                             ))
                             .child(chip_btn(
+                                p,
                                 "snap-apply",
-                                if self.busy { "Applying" } else { "Write pairs" },
+                                if self.busy {
+                                    self.tr("act_applying")
+                                } else {
+                                    self.tr("act_write_pairs")
+                                },
                                 false,
                                 cx.listener(|app, _, _, cx| {
                                     let rows = layout_rows(app.model);
@@ -2535,6 +3533,7 @@ impl RustmakerApp {
                 snap_pairs.into_iter().enumerate().map(|(pi, (label, idxs))| {
                     let active = is_snap_on(&idxs);
                     chip_btn(
+                        p,
                         ("snap-pair", pi),
                         label,
                         active,
@@ -2581,13 +3580,14 @@ impl RustmakerApp {
     }
 
     fn render_actuation_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
         div()
             .h(px(56.0))
             .px_6()
             .flex_shrink_0()
-            .bg(rgb(BG_DEEP))
+            .bg(rgb(p.bg_deep))
             .border_t_1()
-            .border_color(rgb(BORDER_SUBTLE))
+            .border_color(rgb(p.border_subtle))
             .flex()
             .items_center()
             .justify_between()
@@ -2598,23 +3598,28 @@ impl RustmakerApp {
                     .gap_2()
                     .child(div().size(px(6.0)).rounded_full().bg(rgb(
                         if self.status_is_err {
-                            ERR_RED
+                            p.err_red
                         } else if self.unsaved_he {
-                            ACCENT
+                            p.accent
                         } else {
-                            TEXT_MUTED
+                            p.text_muted
                         },
                     )))
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(if self.status_is_err {
-                                ERR_RED
+                                p.err_red
                             } else {
-                                TEXT_SECONDARY
+                                p.text_secondary
                             }))
                             .child(if self.unsaved_he {
-                                format!("Unsaved changes · Profile {}", self.profile + 1)
+                                format!(
+                                    "{} · {} {}",
+                                    self.tr("act_unsaved"),
+                                    self.tr("prof_profile"),
+                                    self.profile + 1
+                                )
                             } else {
                                 self.status_line.clone()
                             }),
@@ -2626,8 +3631,9 @@ impl RustmakerApp {
                     .items_center()
                     .gap_2()
                     .child(chip_btn(
+                        p,
                         "he-fps",
-                        "FPS 0.40 mm",
+                        self.tr("act_preset_fps"),
                         false,
                         cx.listener(|app, _, _, cx| {
                             app.apply_to_selected(|k| {
@@ -2641,8 +3647,9 @@ impl RustmakerApp {
                         }),
                     ))
                     .child(chip_btn(
+                        p,
                         "he-bal",
-                        "Balanced 1.61 mm",
+                        self.tr("act_preset_bal"),
                         false,
                         cx.listener(|app, _, _, cx| {
                             app.apply_to_selected(|k| {
@@ -2656,8 +3663,9 @@ impl RustmakerApp {
                         }),
                     ))
                     .child(chip_btn(
+                        p,
                         "he-type",
-                        "Typing 2.20 mm",
+                        self.tr("act_preset_type"),
                         false,
                         cx.listener(|app, _, _, cx| {
                             app.apply_to_selected(|k| {
@@ -2668,10 +3676,11 @@ impl RustmakerApp {
                             cx.notify();
                         }),
                     ))
-                    .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(rgb(BORDER_SUBTLE)))
+                    .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(rgb(p.border_subtle)))
                     .child(secondary_btn(
+                        p,
                         "reset-key",
-                        "Reset",
+                        self.tr("act_reset"),
                         cx.listener(|app, _, _, cx| {
                             app.apply_to_selected(|k| {
                                 *k = KeyState {
@@ -2689,8 +3698,13 @@ impl RustmakerApp {
                         }),
                     ))
                     .child(primary_btn(
+                        p,
                         "apply-he",
-                        if self.busy { "Applying" } else { "Apply" },
+                        if self.busy {
+                            self.tr("act_applying")
+                        } else {
+                            self.tr("act_apply")
+                        },
                         cx.listener(|app, _, _, cx| {
                             if app.selected_keys.is_empty() {
                                 app.status_is_err = true;
@@ -2725,13 +3739,19 @@ impl RustmakerApp {
         }
     }
 
+    /// Always-playing, realistic keyboard RGB preview (dark PBT caps + underglow border + shine-through legend).
     fn render_rgb_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
         let rows = layout_rows(self.model);
         let row_count = rows.len().max(1) as f32;
         let t = self.rgb_phase;
         let main_led = self.led;
         let side_led = self.sled;
         let ripple = self.rgb_ripple_origin;
+
+        let unit_px: f32 = if self.ai_open { 38.0 } else { 44.0 };
+        let key_h: f32 = if self.ai_open { 34.0 } else { 38.0 };
+        let gap_px: f32 = 4.0;
 
         let key_rows = rows.iter().enumerate().map(|(r_idx, row)| {
             let y_norm = (r_idx as f32 + 0.5) / row_count;
@@ -2740,79 +3760,75 @@ impl RustmakerApp {
             let row_keys = row.iter().map(|k| {
                 let x_norm = (cursor_w + k.width_u * 0.5) / total_w;
                 cursor_w += k.width_u;
-                let color_hex = sample_led_rgb(main_led, x_norm, y_norm, t, ripple);
-                let luma = ((((color_hex >> 16) & 0xFF) as f32) * 0.299
-                    + (((color_hex >> 8) & 0xFF) as f32) * 0.587
-                    + ((color_hex & 0xFF) as f32) * 0.114) as u8;
-                let border_hex = mix_rgb(color_hex, BG_DEEP, 0.35);
-                let cap_bg = mix_rgb(color_hex, BG_BASE, 0.22);
-                let label_color = if luma > 135 { BG_DEEP } else { TEXT_PRIMARY };
-                let kw = (k.width_u * 36.0).max(24.0);
+                let led_hex = sample_led_rgb(main_led, x_norm, y_norm, t, ripple);
+                // Realistic dark PBT keycap with subtle top tint, glowing underglow rim, and shine-through legend
+                let cap_bg = mix_rgb(led_hex, 0x161619, 0.20);
+                let rim_color = mix_rgb(led_hex, 0x26262B, 0.78);
+                let legend_color = mix_rgb(led_hex, 0xD8D8DE, 0.72);
+                let kw = k.width_u * unit_px + (k.width_u - 1.0) * gap_px;
                 let key_idx = k.index;
 
                 div()
                     .id(("rgb-k", key_idx))
                     .cursor_pointer()
                     .w(px(kw))
-                    .h(px(32.0))
-                    .rounded(px(5.0))
+                    .h(px(key_h))
+                    .rounded(px(6.0))
                     .bg(rgb(cap_bg))
                     .border_1()
-                    .border_color(rgb(border_hex))
+                    .border_color(rgb(rim_color))
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_size(px(11.0))
-                    .text_color(rgb(label_color))
+                    .text_color(rgb(legend_color))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.rgb_ripple_origin = Some((x_norm, y_norm, app.rgb_phase));
-                        if !app.rgb_anim_playing {
-                            app.rgb_anim_playing = true;
-                            app.ensure_rgb_anim(cx);
-                        }
                         cx.notify();
                     }))
                     .child(k.label)
             });
 
-            div().flex().items_center().gap_1().children(row_keys)
+            div().flex().items_center().gap(px(gap_px)).children(row_keys)
         });
 
-        let left_strip = div().flex().flex_col().gap_1().justify_center().children(
+        let strip_h = key_h * 0.85;
+        let left_strip = div().flex().flex_col().gap(px(6.0)).justify_center().children(
             (0..6).map(|i| {
                 let y = (i as f32 + 0.5) / 6.0;
                 let c = sample_led_rgb(side_led, 0.0, y, t, ripple);
-                div().w(px(6.0)).h(px(28.0)).rounded(px(3.0)).bg(rgb(c))
+                div().w(px(5.0)).h(px(strip_h)).rounded(px(3.0)).bg(rgb(c))
             }),
         );
-        let right_strip = div().flex().flex_col().gap_1().justify_center().children(
+        let right_strip = div().flex().flex_col().gap(px(6.0)).justify_center().children(
             (0..6).map(|i| {
                 let y = (i as f32 + 0.5) / 6.0;
                 let c = sample_led_rgb(side_led, 1.0, y, t, ripple);
-                div().w(px(6.0)).h(px(28.0)).rounded(px(3.0)).bg(rgb(c))
+                div().w(px(5.0)).h(px(strip_h)).rounded(px(3.0)).bg(rgb(c))
             }),
         );
 
         let cur = self.active_led();
         let meta = format!(
-            "{} · {} · speed {}",
+            "{} · {} · {} {}%",
             match self.led_zone {
-                LedZone::Main => "Main",
-                LedZone::Side => "Side",
+                LedZone::Main => self.tr("led_main"),
+                LedZone::Side => self.tr("led_side"),
             },
             cur.mode_name(),
-            cur.speed,
+            self.tr("led_brightness"),
+            (cur.brightness as u16) * 25
         );
 
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_4()
             .p_5()
             .rounded(px(12.0))
-            .bg(rgb(BG_CARD))
+            .bg(rgb(p.bg_card))
             .border_1()
-            .border_color(rgb(BORDER_SUBTLE))
+            .border_color(rgb(p.border_subtle))
             .child(
                 div()
                     .flex()
@@ -2827,72 +3843,49 @@ impl RustmakerApp {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child("Preview"),
+                                    .text_color(rgb(p.text_primary))
+                                    .child(self.tr("led_preview")),
                             )
                             .child(
                                 div()
                                     .font_family(MONO_FONT)
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(p.text_muted))
                                     .child(meta),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(chip_btn(
-                                "rgb-pulse-btn",
-                                "Pulse",
-                                false,
-                                cx.listener(|app, _, _, cx| {
-                                    app.rgb_ripple_origin = Some((0.5, 0.5, app.rgb_phase));
-                                    if !app.rgb_anim_playing {
-                                        app.rgb_anim_playing = true;
-                                        app.ensure_rgb_anim(cx);
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(chip_btn(
-                                "rgb-play-btn",
-                                if self.rgb_anim_playing {
-                                    "Pause"
-                                } else {
-                                    "Play"
-                                },
-                                false,
-                                cx.listener(|app, _, _, cx| {
-                                    app.rgb_anim_playing = !app.rgb_anim_playing;
-                                    if app.rgb_anim_playing {
-                                        app.ensure_rgb_anim(cx);
-                                    }
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
+                    .child(chip_btn(
+                        p,
+                        "rgb-pulse-btn",
+                        self.tr("led_pulse"),
+                        false,
+                        cx.listener(|app, _, _, cx| {
+                            app.rgb_ripple_origin = Some((0.5, 0.5, app.rgb_phase));
+                            cx.notify();
+                        }),
+                    )),
             )
+            // Always dark physical chassis frame so RGB preview reads naturally on both dark and light UI themes
             .child(
                 div()
                     .w_full()
-                    .py_4()
-                    .rounded(px(8.0))
-                    .bg(rgb(BG_DEEP))
+                    .p_5()
+                    .rounded(px(10.0))
+                    .bg(rgb(0x0E0E10))
                     .border_1()
-                    .border_color(rgb(BORDER_SUBTLE))
+                    .border_color(rgb(0x232328))
                     .flex()
                     .items_center()
                     .justify_center()
                     .gap_4()
                     .child(left_strip)
-                    .child(div().flex().flex_col().gap_1().children(key_rows))
+                    .child(div().flex().flex_col().gap(px(gap_px)).children(key_rows))
                     .child(right_strip),
             )
     }
 
     fn render_custom_fx_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
         let rate_tag = match self.kind {
             ConnectionKind::Wired => "10 fps wired",
             ConnectionKind::Dongle24G => "3 fps 2.4 GHz",
@@ -2905,11 +3898,11 @@ impl RustmakerApp {
             | self.custom_color_b.2 as u32;
 
         let fx_pills = CustomEffect::ALL.into_iter().enumerate().map(|(i, fx)| {
-            let active = self.custom_fx == fx;
             chip_btn(
+                p,
                 ("cfx", i),
                 fx.label(),
-                active,
+                self.custom_fx == fx,
                 cx.listener(move |app, _, _, cx| {
                     app.custom_fx = fx;
                     app.custom_phase = 0.0;
@@ -2919,14 +3912,15 @@ impl RustmakerApp {
         });
 
         let target_pills = [
-            (CustomTarget::Both, "Both"),
-            (CustomTarget::Main, "Main"),
-            (CustomTarget::Side, "Side"),
+            (CustomTarget::Both, self.tr("led_both")),
+            (CustomTarget::Main, self.tr("led_main")),
+            (CustomTarget::Side, self.tr("led_side")),
         ]
         .into_iter()
         .enumerate()
         .map(|(i, (t, label))| {
             chip_btn(
+                p,
                 ("cfx-tgt", i),
                 label,
                 self.custom_target == t,
@@ -2937,19 +3931,25 @@ impl RustmakerApp {
             )
         });
 
-        let speed_pills = [(0u8, "Slow"), (1, "Med"), (2, "Fast"), (3, "Hyper")]
-            .into_iter()
-            .map(|(sp, label)| {
-                chip_btn(
-                    ("cfx-spd", sp as usize),
-                    label,
-                    self.custom_speed == sp,
-                    cx.listener(move |app, _, _, cx| {
-                        app.custom_speed = sp;
-                        cx.notify();
-                    }),
-                )
-            });
+        let speed_pills = [
+            (0u8, self.tr("led_spd_slow")),
+            (1, self.tr("led_spd_med")),
+            (2, self.tr("led_spd_fast")),
+            (3, self.tr("led_spd_hyper")),
+        ]
+        .into_iter()
+        .map(|(sp, label)| {
+            chip_btn(
+                p,
+                ("cfx-spd", sp as usize),
+                label,
+                self.custom_speed == sp,
+                cx.listener(move |app, _, _, cx| {
+                    app.custom_speed = sp;
+                    cx.notify();
+                }),
+            )
+        });
 
         div()
             .flex()
@@ -2957,18 +3957,19 @@ impl RustmakerApp {
             .gap_4()
             .p_5()
             .rounded(px(12.0))
-            .bg(rgb(BG_CARD))
+            .bg(rgb(p.bg_card))
             .border_1()
             .border_color(rgb(if self.custom_running {
-                ACCENT_BORDER
+                p.accent_border
             } else {
-                BORDER_SUBTLE
+                p.border_subtle
             }))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .child(
                         div()
                             .flex()
@@ -2978,45 +3979,35 @@ impl RustmakerApp {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child("Host-driven effects"),
+                                    .text_color(rgb(p.text_primary))
+                                    .child(self.tr("led_host_fx")),
                             )
                             .child(
                                 div()
                                     .font_family(MONO_FONT)
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(p.text_muted))
                                     .child(rate_tag),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(self.custom_fx.desc()),
-                            )
-                            .child(primary_btn(
-                                "cfx-toggle",
-                                if self.custom_running {
-                                    "Stop"
-                                } else {
-                                    "Start"
-                                },
-                                cx.listener(|app, _, _, cx| {
-                                    if app.custom_running {
-                                        app.stop_custom_fx(cx);
-                                    } else {
-                                        app.start_custom_fx(cx);
-                                    }
-                                }),
-                            )),
-                    ),
+                    .child(primary_btn(
+                        p,
+                        "cfx-toggle",
+                        if self.custom_running {
+                            self.tr("led_stop")
+                        } else {
+                            self.tr("led_start")
+                        },
+                        cx.listener(|app, _, _, cx| {
+                            if app.custom_running {
+                                app.stop_custom_fx(cx);
+                            } else {
+                                app.start_custom_fx(cx);
+                            }
+                        }),
+                    )),
             )
+            .child(div().text_xs().text_color(rgb(p.text_muted)).child(self.custom_fx.desc()))
             .child(div().flex().flex_wrap().gap_2().children(fx_pills))
             .child(
                 div()
@@ -3035,18 +4026,19 @@ impl RustmakerApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("A"))
+                                    .child(div().text_xs().text_color(rgb(p.text_muted)).child("A"))
                                     .child(
                                         div()
                                             .size(px(16.0))
                                             .rounded(px(4.0))
                                             .bg(rgb(ca_hex))
                                             .border_1()
-                                            .border_color(rgb(BORDER_STRONG)),
+                                            .border_color(rgb(p.border_strong)),
                                     )
                                     .child(chip_btn(
+                                        p,
                                         "cfx-ca-use",
-                                        "Set",
+                                        self.tr("led_set"),
                                         false,
                                         cx.listener(|app, _, _, cx| {
                                             let c = app.active_led();
@@ -3060,18 +4052,19 @@ impl RustmakerApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("B"))
+                                    .child(div().text_xs().text_color(rgb(p.text_muted)).child("B"))
                                     .child(
                                         div()
                                             .size(px(16.0))
                                             .rounded(px(4.0))
                                             .bg(rgb(cb_hex))
                                             .border_1()
-                                            .border_color(rgb(BORDER_STRONG)),
+                                            .border_color(rgb(p.border_strong)),
                                     )
                                     .child(chip_btn(
+                                        p,
                                         "cfx-cb-use",
-                                        "Set",
+                                        self.tr("led_set"),
                                         false,
                                         cx.listener(|app, _, _, cx| {
                                             let c = app.active_led();
@@ -3081,8 +4074,9 @@ impl RustmakerApp {
                                     )),
                             )
                             .child(chip_btn(
+                                p,
                                 "cfx-swap-ab",
-                                "Swap",
+                                self.tr("led_swap"),
                                 false,
                                 cx.listener(|app, _, _, cx| {
                                     std::mem::swap(
@@ -3096,6 +4090,7 @@ impl RustmakerApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_4()
                             .child(
@@ -3107,8 +4102,8 @@ impl RustmakerApp {
                                         div()
                                             .pr_1()
                                             .text_xs()
-                                            .text_color(rgb(TEXT_MUTED))
-                                            .child("Speed"),
+                                            .text_color(rgb(p.text_muted))
+                                            .child(self.tr("led_speed")),
                                     )
                                     .children(speed_pills),
                             )
@@ -3121,8 +4116,8 @@ impl RustmakerApp {
                                         div()
                                             .pr_1()
                                             .text_xs()
-                                            .text_color(rgb(TEXT_MUTED))
-                                            .child("Zone"),
+                                            .text_color(rgb(p.text_muted))
+                                            .child(self.tr("led_zone")),
                                     )
                                     .children(target_pills),
                             ),
@@ -3131,6 +4126,7 @@ impl RustmakerApp {
     }
 
     fn render_lighting(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
         let cur = self.active_led();
         let preview_hex = cur.hex_rgb();
         let modes = led_modes_in_category(self.led_category);
@@ -3214,6 +4210,7 @@ impl RustmakerApp {
             ),
         ];
 
+        // Header: zone switcher + instant-sync status + quick zone actions (no Apply button!)
         let header = div()
             .flex()
             .items_center()
@@ -3227,8 +4224,8 @@ impl RustmakerApp {
                         div()
                             .text_lg()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child("Lighting"),
+                            .text_color(rgb(p.text_primary))
+                            .child(self.tr("led_title")),
                     )
                     .child(
                         div()
@@ -3236,12 +4233,13 @@ impl RustmakerApp {
                             .gap_1()
                             .p_1()
                             .rounded(px(8.0))
-                            .bg(rgb(BG_DEEP))
+                            .bg(rgb(p.bg_deep))
                             .border_1()
-                            .border_color(rgb(BORDER_SUBTLE))
+                            .border_color(rgb(p.border_subtle))
                             .child(zone_tab(
+                                p,
                                 "zone-main",
-                                "Main keys",
+                                self.tr("led_main_keys"),
                                 self.led_zone == LedZone::Main,
                                 cx.listener(|app, _, _, cx| {
                                     app.led_zone = LedZone::Main;
@@ -3249,14 +4247,35 @@ impl RustmakerApp {
                                 }),
                             ))
                             .child(zone_tab(
+                                p,
                                 "zone-side",
-                                "Side bar",
+                                self.tr("led_side_bar"),
                                 self.led_zone == LedZone::Side,
                                 cx.listener(|app, _, _, cx| {
                                     app.led_zone = LedZone::Side;
                                     cx.notify();
                                 }),
                             )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(6.0)).rounded_full().bg(rgb(
+                                if self.led_sync_in_flight {
+                                    p.accent
+                                } else {
+                                    p.ok_green
+                                },
+                            )))
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_xs()
+                                    .text_color(rgb(p.text_muted))
+                                    .child(self.tr("led_instant_badge")),
+                            ),
                     ),
             )
             .child(
@@ -3265,20 +4284,21 @@ impl RustmakerApp {
                     .items_center()
                     .gap_2()
                     .child(chip_btn(
+                        p,
                         "swap-led-zones",
-                        "Swap",
+                        self.tr("led_swap"),
                         false,
                         cx.listener(|app, _, _, cx| {
                             std::mem::swap(&mut app.led, &mut app.sled);
-                            app.status_line = "Swapped main and side lighting".to_string();
-                            cx.notify();
+                            app.schedule_led_instant_sync(true, true, cx);
                         }),
                     ))
                     .child(chip_btn(
+                        p,
                         "sync-led-zones",
                         match self.led_zone {
-                            LedZone::Main => "Copy to side",
-                            LedZone::Side => "Copy to main",
+                            LedZone::Main => self.tr("led_copy_side"),
+                            LedZone::Side => self.tr("led_copy_main"),
                         },
                         false,
                         cx.listener(|app, _, _, cx| {
@@ -3286,84 +4306,35 @@ impl RustmakerApp {
                                 LedZone::Main => app.sled = app.led,
                                 LedZone::Side => app.led = app.sled,
                             }
-                            app.status_line = "Copied LED settings".to_string();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(chip_btn(
-                        "apply-both-led",
-                        "Apply both",
-                        false,
-                        cx.listener(|app, _, _, cx| {
-                            let (vid, pid, m, s) = (app.vid, app.pid, app.led, app.sled);
-                            app.run_write(
-                                "Main and side LED".to_string(),
-                                move || write_both_leds(vid, pid, m, s),
-                                cx,
-                            );
+                            app.schedule_led_instant_sync(true, true, cx);
                         }),
                     ))
                     .child(secondary_btn(
+                        p,
                         "restore-led",
-                        if has_backup { "Restore" } else { "No backup" },
-                        cx.listener(|app, _, _, cx| {
-                            let (vid, pid) = (app.vid, app.pid);
-                            match app.led_zone {
-                                LedZone::Main => {
-                                    if let Some(orig) = app.original_led {
-                                        app.led = orig;
-                                        app.run_write(
-                                            format!("Restore main {}", orig.mode_name()),
-                                            move || write_led(vid, pid, orig),
-                                            cx,
-                                        );
-                                    }
-                                }
-                                LedZone::Side => {
-                                    if let Some(orig) = app.original_sled {
-                                        app.sled = orig;
-                                        app.run_write(
-                                            format!("Restore side {}", orig.mode_name()),
-                                            move || write_sled(vid, pid, orig),
-                                            cx,
-                                        );
-                                    }
+                        if has_backup {
+                            self.tr("led_restore")
+                        } else {
+                            self.tr("led_no_backup")
+                        },
+                        cx.listener(|app, _, _, cx| match app.led_zone {
+                            LedZone::Main => {
+                                if let Some(orig) = app.original_led {
+                                    app.led = orig;
+                                    app.schedule_led_instant_sync(true, false, cx);
                                 }
                             }
-                        }),
-                    ))
-                    .child(primary_btn(
-                        "apply-led",
-                        match self.led_zone {
-                            LedZone::Main => "Apply main",
-                            LedZone::Side => "Apply side",
-                        },
-                        cx.listener(|app, _, _, cx| {
-                            app.stop_custom_fx(cx);
-                            let (vid, pid) = (app.vid, app.pid);
-                            match app.led_zone {
-                                LedZone::Main => {
-                                    let led = app.led;
-                                    app.run_write(
-                                        format!("Main LED {}", led.mode_name()),
-                                        move || write_led(vid, pid, led),
-                                        cx,
-                                    );
-                                }
-                                LedZone::Side => {
-                                    let sled = app.sled;
-                                    app.run_write(
-                                        format!("Side LED {}", sled.mode_name()),
-                                        move || write_sled(vid, pid, sled),
-                                        cx,
-                                    );
+                            LedZone::Side => {
+                                if let Some(orig) = app.original_sled {
+                                    app.sled = orig;
+                                    app.schedule_led_instant_sync(false, true, cx);
                                 }
                             }
                         }),
                     )),
             );
 
-        let presets_card = section_card("Quick themes").child(
+        let presets_card = section_card(p, self.tr("led_quick_themes")).child(
             div().flex().flex_wrap().gap_2().children(themes.iter().enumerate().map(
                 |(i, &(name, dot, main_p, side_p))| {
                     div()
@@ -3376,30 +4347,24 @@ impl RustmakerApp {
                         .px_3()
                         .py_2()
                         .rounded(px(8.0))
-                        .bg(rgb(BG_RAISED))
-                        .hover(|s| s.bg(rgb(BG_RAISED_HOVER)))
+                        .bg(rgb(p.bg_raised))
+                        .hover(|s| s.bg(rgb(p.bg_raised_hover)))
                         .border_1()
-                        .border_color(rgb(BORDER_SUBTLE))
+                        .border_color(rgb(p.border_subtle))
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            app.stop_custom_fx(cx);
                             app.led = main_p;
                             app.sled = side_p;
-                            let (vid, pid) = (app.vid, app.pid);
-                            app.run_write(
-                                format!("{name} lighting"),
-                                move || write_both_leds(vid, pid, main_p, side_p),
-                                cx,
-                            );
+                            app.schedule_led_instant_sync(true, true, cx);
                         }))
                         .child(div().size(px(8.0)).rounded_full().bg(rgb(dot)))
-                        .child(div().text_xs().text_color(rgb(TEXT_PRIMARY)).child(name))
+                        .child(div().text_xs().text_color(rgb(p.text_primary)).child(name))
                 },
             )),
         );
 
         let cur_hue = rgb_to_hue(cur.r, cur.g, cur.b);
 
-        let color_card = section_card("Color")
+        let color_card = section_card(p, self.tr("led_color"))
             .child(div().flex().flex_wrap().gap_2().children(
                 SWATCHES.iter().enumerate().map(|(i, (_name, r, g, b))| {
                     let hex = ((*r as u32) << 16) | ((*g as u32) << 8) | *b as u32;
@@ -3412,18 +4377,18 @@ impl RustmakerApp {
                         .rounded(px(6.0))
                         .bg(rgb(hex))
                         .border_2()
-                        .border_color(rgb(if selected { TEXT_PRIMARY } else { BG_CARD }))
+                        .border_color(rgb(if selected { p.text_primary } else { p.bg_card }))
                         .on_click(cx.listener(move |app, _, _, cx| {
                             let target = app.active_led_mut();
                             target.r = rr;
                             target.g = gg;
                             target.b = bb;
                             target.options = (target.options & 0xF0) | 0x07;
-                            cx.notify();
+                            app.sync_active_led(cx);
                         }))
                 }),
             ))
-            .child(hue_slider_row(cur_hue, cx))
+            .child(hue_slider_row(p, self.tr("led_hue"), cur_hue, cx))
             .child(
                 div()
                     .flex()
@@ -3440,13 +4405,13 @@ impl RustmakerApp {
                                     .rounded(px(4.0))
                                     .bg(rgb(preview_hex))
                                     .border_1()
-                                    .border_color(rgb(BORDER_STRONG)),
+                                    .border_color(rgb(p.border_strong)),
                             )
                             .child(
                                 div()
                                     .font_family(MONO_FONT)
                                     .text_xs()
-                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .text_color(rgb(p.text_secondary))
                                     .child(format!("#{:02X}{:02X}{:02X}", cur.r, cur.g, cur.b)),
                             ),
                     )
@@ -3455,15 +4420,21 @@ impl RustmakerApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("Rainbow"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(p.text_muted))
+                                    .child(self.tr("led_rainbow")),
+                            )
                             .child(pill_toggle_only(
+                                p,
                                 cur.dazzle(),
                                 "toggle-dazzle",
                                 cx.listener(|app, _, _, cx| {
                                     let target = app.active_led_mut();
                                     let low = if target.dazzle() { 0x07 } else { 0x08 };
                                     target.options = (target.options & 0xF0) | low;
-                                    cx.notify();
+                                    app.sync_active_led(cx);
                                 }),
                             )),
                     ),
@@ -3474,8 +4445,9 @@ impl RustmakerApp {
                     .flex_wrap()
                     .gap_2()
                     .child(chip_btn(
+                        p,
                         "clr-rand",
-                        "Random",
+                        self.tr("led_random"),
                         false,
                         cx.listener(|app, _, _, cx| {
                             let (r, g, b) = app.next_rand_color();
@@ -3484,12 +4456,13 @@ impl RustmakerApp {
                             t.g = g;
                             t.b = b;
                             t.options = (t.options & 0xF0) | 0x07;
-                            cx.notify();
+                            app.sync_active_led(cx);
                         }),
                     ))
                     .child(chip_btn(
+                        p,
                         "clr-inv",
-                        "Invert",
+                        self.tr("led_invert"),
                         false,
                         cx.listener(|app, _, _, cx| {
                             let t = app.active_led_mut();
@@ -3497,31 +4470,33 @@ impl RustmakerApp {
                             t.g = 255 - t.g;
                             t.b = 255 - t.b;
                             t.options = (t.options & 0xF0) | 0x07;
-                            cx.notify();
+                            app.sync_active_led(cx);
                         }),
                     ))
                     .child(chip_btn(
+                        p,
                         "clr-warm",
-                        "Warm",
+                        self.tr("led_warm"),
                         false,
                         cx.listener(|app, _, _, cx| {
                             let t = app.active_led_mut();
                             t.r = t.r.saturating_add(30);
                             t.b = t.b.saturating_sub(30);
                             t.options = (t.options & 0xF0) | 0x07;
-                            cx.notify();
+                            app.sync_active_led(cx);
                         }),
                     ))
                     .child(chip_btn(
+                        p,
                         "clr-cool",
-                        "Cool",
+                        self.tr("led_cool"),
                         false,
                         cx.listener(|app, _, _, cx| {
                             let t = app.active_led_mut();
                             t.b = t.b.saturating_add(30);
                             t.r = t.r.saturating_sub(30);
                             t.options = (t.options & 0xF0) | 0x07;
-                            cx.notify();
+                            app.sync_active_led(cx);
                         }),
                     )),
             )
@@ -3531,59 +4506,74 @@ impl RustmakerApp {
                     .flex_col()
                     .gap_2()
                     .child(rgb_slider_row(
-                        "Red",
+                        p,
+                        self.tr("led_red"),
                         cur.r,
                         0xE5484D,
                         DragSlider::Red,
                         "sl-r",
                         cx,
-                        |app, v| {
+                        |app, v, cx| {
                             let t = app.active_led_mut();
                             t.r = v;
                             t.options = (t.options & 0xF0) | 0x07;
+                            app.sync_active_led(cx);
                         },
                     ))
                     .child(rgb_slider_row(
-                        "Green",
+                        p,
+                        self.tr("led_green"),
                         cur.g,
                         0x4CC38A,
                         DragSlider::Green,
                         "sl-g",
                         cx,
-                        |app, v| {
+                        |app, v, cx| {
                             let t = app.active_led_mut();
                             t.g = v;
                             t.options = (t.options & 0xF0) | 0x07;
+                            app.sync_active_led(cx);
                         },
                     ))
                     .child(rgb_slider_row(
-                        "Blue",
+                        p,
+                        self.tr("led_blue"),
                         cur.b,
                         0x5B9AF8,
                         DragSlider::Blue,
                         "sl-b",
                         cx,
-                        |app, v| {
+                        |app, v, cx| {
                             let t = app.active_led_mut();
                             t.b = v;
                             t.options = (t.options & 0xF0) | 0x07;
+                            app.sync_active_led(cx);
                         },
                     )),
             );
 
-        let effect_card = section_card("Onboard effect")
+        let cat_labels = [
+            self.tr("led_cat_static"),
+            self.tr("led_cat_dynamic"),
+            self.tr("led_cat_reactive"),
+            self.tr("led_cat_ambient"),
+        ];
+
+        let effect_card = section_card(p, self.tr("led_onboard_fx"))
             .child(div().flex().gap_1().children(LED_CATEGORIES.iter().enumerate().map(
                 |(idx, cat)| {
                     let active = self.led_category == *cat;
                     let cat_name = *cat;
+                    let disp = cat_labels.get(idx).copied().unwrap_or(cat_name);
                     zone_tab(
+                        p,
                         match idx {
                             0 => "cat-0",
                             1 => "cat-1",
                             2 => "cat-2",
                             _ => "cat-3",
                         },
-                        cat_name,
+                        disp,
                         active,
                         cx.listener(move |app, _, _, cx| {
                             app.led_category = cat_name;
@@ -3595,52 +4585,73 @@ impl RustmakerApp {
             .child(div().flex().flex_wrap().gap_2().children(modes.into_iter().map(
                 |(id, name)| {
                     chip_btn(
+                        p,
                         ("mode", id as usize),
                         name,
                         cur.mode == id,
                         cx.listener(move |app, _, _, cx| {
                             app.active_led_mut().mode = id;
-                            cx.notify();
+                            app.sync_active_led(cx);
                         }),
                     )
                 },
             )));
 
-        let adjust_card = section_card("Parameters")
+        let adjust_card = section_card(p, self.tr("led_params"))
             .child(labeled_row(
-                "Brightness",
-                labeled_seg_u8(
+                p,
+                self.tr("led_brightness"),
+                labeled_seg_u8_cx(
+                    p,
                     "bright",
-                    &[(0, "Off"), (1, "25%"), (2, "50%"), (3, "75%"), (4, "100%")],
+                    &[
+                        (0, self.tr("led_off")),
+                        (1, "25%"),
+                        (2, "50%"),
+                        (3, "75%"),
+                        (4, "100%"),
+                    ],
                     cur.brightness,
                     cx,
-                    |app, v| {
+                    |app, v, cx| {
                         app.active_led_mut().brightness = v;
+                        app.sync_active_led(cx);
                     },
                 ),
             ))
             .child(labeled_row(
-                "Speed",
-                labeled_seg_u8(
+                p,
+                self.tr("led_speed"),
+                labeled_seg_u8_cx(
+                    p,
                     "speed",
                     &[(0, "1"), (1, "2"), (2, "3"), (3, "4"), (4, "5")],
                     cur.speed,
                     cx,
-                    |app, v| {
+                    |app, v, cx| {
                         app.active_led_mut().speed = v;
+                        app.sync_active_led(cx);
                     },
                 ),
             ))
             .child(labeled_row(
-                "Direction",
-                labeled_seg_u8(
+                p,
+                self.tr("led_direction"),
+                labeled_seg_u8_cx(
+                    p,
                     "dir",
-                    &[(0, "Right"), (1, "Left"), (2, "Down"), (3, "Up")],
+                    &[
+                        (0, self.tr("led_dir_right")),
+                        (1, self.tr("led_dir_left")),
+                        (2, self.tr("led_dir_down")),
+                        (3, self.tr("led_dir_up")),
+                    ],
                     cur.direction(),
                     cx,
-                    |app, v| {
+                    |app, v, cx| {
                         let target = app.active_led_mut();
                         target.options = (target.options & 0x0F) | (v << 4);
+                        app.sync_active_led(cx);
                     },
                 ),
             ));
@@ -3681,7 +4692,8 @@ impl RustmakerApp {
     }
 
     fn render_performance(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let polling_card = section_card("Polling rate").child(
+        let p = self.palette();
+        let polling_card = section_card(p, self.tr("perf_polling")).child(
             div().flex().flex_wrap().gap_2().children(POLLING_RATES_HZ.iter().enumerate().map(
                 |(idx, hz)| {
                     let code = idx as u8;
@@ -3694,19 +4706,19 @@ impl RustmakerApp {
                         .w(px(100.0))
                         .py_2()
                         .rounded(px(8.0))
-                        .bg(rgb(if active { ACCENT_BG } else { BG_RAISED }))
+                        .bg(rgb(if active { p.accent_bg } else { p.bg_raised }))
                         .hover(|s| {
                             s.bg(rgb(if active {
-                                ACCENT_BG
+                                p.accent_bg
                             } else {
-                                BG_RAISED_HOVER
+                                p.bg_raised_hover
                             }))
                         })
                         .border_1()
                         .border_color(rgb(if active {
-                            ACCENT_BORDER
+                            p.accent_border
                         } else {
-                            BORDER_SUBTLE
+                            p.border_subtle
                         }))
                         .flex()
                         .flex_col()
@@ -3725,22 +4737,23 @@ impl RustmakerApp {
                             div()
                                 .font_family(MONO_FONT)
                                 .text_sm()
-                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_color(rgb(p.text_primary))
                                 .child(format!("{hz_val} Hz")),
                         )
                         .child(
                             div()
                                 .font_family(MONO_FONT)
                                 .text_xs()
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(p.text_muted))
                                 .child(lat),
                         )
                 },
             )),
         );
 
-        let debounce_card = section_card("Key debounce").child(labeled_row(
-            "Delay",
+        let debounce_card = section_card(p, self.tr("perf_debounce")).child(labeled_row(
+            p,
+            self.tr("perf_delay"),
             div().flex().gap_2().children([0u8, 2, 4, 8].into_iter().map(|ms| {
                 let active = self.debounce_ms == ms;
                 div()
@@ -3749,25 +4762,29 @@ impl RustmakerApp {
                     .h(px(32.0))
                     .px_3()
                     .rounded(px(8.0))
-                    .bg(rgb(if active { ACCENT_BG } else { BG_RAISED }))
+                    .bg(rgb(if active { p.accent_bg } else { p.bg_raised }))
                     .hover(|s| {
                         s.bg(rgb(if active {
-                            ACCENT_BG
+                            p.accent_bg
                         } else {
-                            BG_RAISED_HOVER
+                            p.bg_raised_hover
                         }))
                     })
                     .border_1()
                     .border_color(rgb(if active {
-                        ACCENT_BORDER
+                        p.accent_border
                     } else {
-                        BORDER_SUBTLE
+                        p.border_subtle
                     }))
                     .flex()
                     .items_center()
                     .font_family(MONO_FONT)
                     .text_xs()
-                    .text_color(rgb(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }))
+                    .text_color(rgb(if active {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    }))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.debounce_ms = ms;
                         let (vid, pid) = (app.vid, app.pid);
@@ -3781,10 +4798,12 @@ impl RustmakerApp {
             })),
         ));
 
-        let options_card = section_card("Keyboard options")
+        let options_card = section_card(p, self.tr("perf_options"))
             .child(labeled_row(
-                "OS layout",
+                p,
+                self.tr("perf_os_layout"),
                 labeled_seg_u8(
+                    p,
                     "opt-os",
                     &[(0, "Windows"), (1, "macOS")],
                     self.options.os_mode,
@@ -3793,8 +4812,9 @@ impl RustmakerApp {
                 ),
             ))
             .child(pill_toggle_row(
-                "WASD / Arrow swap",
-                "Swap WASD with arrow keys",
+                p,
+                self.tr("perf_wasd_swap"),
+                self.tr("perf_wasd_desc"),
                 self.options.wasd_swap != 0,
                 "opt-wasd",
                 cx.listener(|app, _, _, cx| {
@@ -3803,8 +4823,9 @@ impl RustmakerApp {
                 }),
             ))
             .child(pill_toggle_row(
-                "Anti-mistouch filter",
-                "Ignore brief accidental key presses",
+                p,
+                self.tr("perf_mistouch"),
+                self.tr("perf_mistouch_desc"),
                 self.options.anti_mistouch != 0,
                 "opt-mis",
                 cx.listener(|app, _, _, cx| {
@@ -3813,8 +4834,9 @@ impl RustmakerApp {
                 }),
             ))
             .child(pill_toggle_row(
-                "Secondary Fn layer",
-                "Enable alternate Fn key layer",
+                p,
+                self.tr("perf_fn_layer"),
+                self.tr("perf_fn_desc"),
                 self.options.fn_layer != 0,
                 "opt-fn",
                 cx.listener(|app, _, _, cx| {
@@ -3823,15 +4845,17 @@ impl RustmakerApp {
                 }),
             ))
             .child(labeled_row(
-                "RT stability",
-                segmented_u8("rt-stab", 0..=5, self.options.rt_stability, cx, |app, v| {
+                p,
+                self.tr("perf_rt_stab"),
+                segmented_u8(p, "rt-stab", 0..=5, self.options.rt_stability, cx, |app, v| {
                     app.options.rt_stability = v;
                 }),
             ))
             .child(
                 div().pt_2().flex().justify_end().child(primary_btn(
+                    p,
                     "apply-opt",
-                    "Apply options",
+                    self.tr("perf_apply_opt"),
                     cx.listener(|app, _, _, cx| {
                         let opts = app.options;
                         let (vid, pid) = (app.vid, app.pid);
@@ -3844,20 +4868,24 @@ impl RustmakerApp {
                 )),
             );
 
-        let sleep_card = section_card("Wireless sleep")
+        let sleep_card = section_card(p, self.tr("perf_sleep"))
             .child(labeled_row(
+                p,
                 "Bluetooth",
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(sleep_quick_row(
+                        p,
                         "bt",
+                        self.tr("led_off"),
                         self.sleep_bt,
                         cx,
                         |app, v| app.sleep_bt = v,
                     ))
                     .child(chip_btn(
+                        p,
                         "bt-m",
                         "−",
                         false,
@@ -3873,10 +4901,11 @@ impl RustmakerApp {
                             .justify_center()
                             .font_family(MONO_FONT)
                             .text_xs()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(p.text_secondary))
                             .child(format!("{}m", self.sleep_bt)),
                     )
                     .child(chip_btn(
+                        p,
                         "bt-p",
                         "+",
                         false,
@@ -3887,18 +4916,22 @@ impl RustmakerApp {
                     )),
             ))
             .child(labeled_row(
+                p,
                 "2.4 GHz",
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(sleep_quick_row(
+                        p,
                         "rf",
+                        self.tr("led_off"),
                         self.sleep_rf,
                         cx,
                         |app, v| app.sleep_rf = v,
                     ))
                     .child(chip_btn(
+                        p,
                         "rf-m",
                         "−",
                         false,
@@ -3914,10 +4947,11 @@ impl RustmakerApp {
                             .justify_center()
                             .font_family(MONO_FONT)
                             .text_xs()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(p.text_secondary))
                             .child(format!("{}m", self.sleep_rf)),
                     )
                     .child(chip_btn(
+                        p,
                         "rf-p",
                         "+",
                         false,
@@ -3929,8 +4963,9 @@ impl RustmakerApp {
             ))
             .child(
                 div().pt_2().flex().justify_end().child(primary_btn(
+                    p,
                     "apply-sleep",
-                    "Apply sleep timers",
+                    self.tr("perf_apply_sleep"),
                     cx.listener(|app, _, _, cx| {
                         let (bt, rf) = (app.sleep_bt, app.sleep_rf);
                         let (vid, pid) = (app.vid, app.pid);
@@ -3951,8 +4986,8 @@ impl RustmakerApp {
                 div()
                     .text_lg()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .child("Performance"),
+                    .text_color(rgb(p.text_primary))
+                    .child(self.tr("perf_title")),
             )
             .child(
                 div()
@@ -3983,53 +5018,59 @@ impl RustmakerApp {
     }
 
     fn render_profiles(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let profile_card = section_card("Onboard profile").child(
-            div().flex().gap_2().children((0u8..4).map(|p| {
-                let active = self.profile == p;
+        let p = self.palette();
+        let prof_word = self.tr("prof_profile");
+        let profile_card = section_card(p, self.tr("prof_onboard")).child(
+            div().flex().gap_2().children((0u8..4).map(|idx| {
+                let active = self.profile == idx;
                 div()
-                    .id(("prof", p as usize))
+                    .id(("prof", idx as usize))
                     .cursor_pointer()
                     .flex_1()
                     .h(px(36.0))
                     .rounded(px(8.0))
-                    .bg(rgb(if active { ACCENT_BG } else { BG_RAISED }))
+                    .bg(rgb(if active { p.accent_bg } else { p.bg_raised }))
                     .hover(|s| {
                         s.bg(rgb(if active {
-                            ACCENT_BG
+                            p.accent_bg
                         } else {
-                            BG_RAISED_HOVER
+                            p.bg_raised_hover
                         }))
                     })
                     .border_1()
                     .border_color(rgb(if active {
-                        ACCENT_BORDER
+                        p.accent_border
                     } else {
-                        BORDER_SUBTLE
+                        p.border_subtle
                     }))
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_sm()
-                    .text_color(rgb(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }))
+                    .text_color(rgb(if active {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    }))
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        app.profile = p;
+                        app.profile = idx;
                         app.mag = None;
                         let (vid, pid) = (app.vid, app.pid);
                         app.run_write(
-                            format!("Profile {}", p + 1),
-                            move || write_profile(vid, pid, p),
+                            format!("Profile {}", idx + 1),
+                            move || write_profile(vid, pid, idx),
                             cx,
                         );
                     }))
-                    .child(format!("Profile {}", p + 1))
+                    .child(format!("{prof_word} {}", idx + 1))
             })),
         );
 
-        let log_card = section_card("Activity").child(if self.log.is_empty() {
+        let log_card = section_card(p, self.tr("prof_activity")).child(if self.log.is_empty() {
             div()
                 .text_xs()
-                .text_color(rgb(TEXT_MUTED))
-                .child("No activity yet")
+                .text_color(rgb(p.text_muted))
+                .child(self.tr("prof_no_activity"))
                 .into_any_element()
         } else {
             div()
@@ -4049,12 +5090,12 @@ impl RustmakerApp {
                                 .text_color(rgb(e.color))
                                 .child(e.tag),
                         )
-                        .child(div().text_color(rgb(TEXT_SECONDARY)).child(e.message.clone()))
+                        .child(div().text_color(rgb(p.text_secondary)).child(e.message.clone()))
                 }))
                 .into_any_element()
         });
 
-        let presets_card = section_card("Saved presets")
+        let presets_card = section_card(p, self.tr("prof_saved_presets"))
             .child(
                 div()
                     .flex()
@@ -4064,29 +5105,34 @@ impl RustmakerApp {
                         div()
                             .font_family(MONO_FONT)
                             .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(format!("{} saved", self.presets.len())),
+                            .text_color(rgb(p.text_muted))
+                            .child(format!(
+                                "{} {}",
+                                self.presets.len(),
+                                self.tr("prof_saved_count")
+                            )),
                     )
                     .child(primary_btn(
+                        p,
                         "save-preset",
-                        "Save current",
+                        self.tr("prof_save_current"),
                         cx.listener(|app, _, _, cx| app.save_current_preset(cx)),
                     )),
             )
             .child(if self.presets.is_empty() {
                 div()
                     .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("Save lighting, polling, and options as a local preset")
+                    .text_color(rgb(p.text_muted))
+                    .child(self.tr("prof_empty_presets"))
                     .into_any_element()
             } else {
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .children(self.presets.iter().enumerate().map(|(idx, p)| {
-                        let pl = p.clone();
-                        let del_name = p.name.clone();
+                    .children(self.presets.iter().enumerate().map(|(idx, pr)| {
+                        let pl = pr.clone();
+                        let del_name = pr.name.clone();
                         div()
                             .flex()
                             .items_center()
@@ -4094,9 +5140,9 @@ impl RustmakerApp {
                             .px_3()
                             .py_2()
                             .rounded(px(8.0))
-                            .bg(rgb(BG_RAISED))
+                            .bg(rgb(p.bg_raised))
                             .border_1()
-                            .border_color(rgb(BORDER_SUBTLE))
+                            .border_color(rgb(p.border_subtle))
                             .child(
                                 div()
                                     .flex()
@@ -4106,23 +5152,23 @@ impl RustmakerApp {
                                         div()
                                             .size(px(8.0))
                                             .rounded_full()
-                                            .bg(rgb(p.led.hex_rgb())),
+                                            .bg(rgb(pr.led.hex_rgb())),
                                     )
                                     .child(
                                         div()
                                             .text_sm()
-                                            .text_color(rgb(TEXT_PRIMARY))
-                                            .child(p.name.clone()),
+                                            .text_color(rgb(p.text_primary))
+                                            .child(pr.name.clone()),
                                     )
                                     .child(
                                         div()
                                             .font_family(MONO_FONT)
                                             .text_xs()
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(p.text_muted))
                                             .child(format!(
                                                 "{} · {} Hz",
-                                                p.led.mode_name(),
-                                                polling_rate_hz(p.polling_code).unwrap_or(0)
+                                                pr.led.mode_name(),
+                                                polling_rate_hz(pr.polling_code).unwrap_or(0)
                                             )),
                                     ),
                             )
@@ -4131,8 +5177,9 @@ impl RustmakerApp {
                                     .flex()
                                     .gap_2()
                                     .child(chip_btn(
+                                        p,
                                         ("load", idx),
-                                        "Load",
+                                        self.tr("prof_load"),
                                         false,
                                         cx.listener(move |app, _, _, cx| {
                                             app.led = pl.led;
@@ -4146,12 +5193,13 @@ impl RustmakerApp {
                                             app.sleep_bt = pl.sleep_bt;
                                             app.sleep_rf = pl.sleep_rf;
                                             app.status_line = format!("Loaded {}", pl.name);
-                                            cx.notify();
+                                            app.schedule_led_instant_sync(true, true, cx);
                                         }),
                                     ))
                                     .child(chip_btn(
+                                        p,
                                         ("del", idx),
-                                        "Delete",
+                                        self.tr("prof_delete"),
                                         false,
                                         cx.listener(move |app, _, _, cx| {
                                             let _ = delete_preset(&del_name);
@@ -4172,8 +5220,8 @@ impl RustmakerApp {
                 div()
                     .text_lg()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .child("Profiles"),
+                    .text_color(rgb(p.text_primary))
+                    .child(self.tr("prof_title")),
             )
             .child(
                 div()
@@ -4202,7 +5250,251 @@ impl RustmakerApp {
             )
     }
 
+    fn render_about(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let version = env!("CARGO_PKG_VERSION");
+
+        let hero_card = div()
+            .p_6()
+            .rounded(px(12.0))
+            .bg(rgb(p.bg_card))
+            .border_1()
+            .border_color(rgb(p.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_6()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .size(px(48.0))
+                            .flex_shrink_0()
+                            .child(render_logo_mark(p.accent)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(p.text_primary))
+                                            .child("rustmaker"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_xs()
+                                            .text_color(rgb(p.accent))
+                                            .child(format!("v{version}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(p.text_secondary))
+                                    .child("Config-only Hall-Effect keyboard studio for Epomaker & RongYuan (0x3151) boards"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(secondary_btn(
+                        p,
+                        "about-copy-ver",
+                        "Copy version",
+                        cx.listener(move |app, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                                "rustmaker v{version}"
+                            )));
+                            app.status_is_err = false;
+                            app.status_line = format!("Copied rustmaker v{version}");
+                            cx.notify();
+                        }),
+                    ))
+                    .child(secondary_btn(
+                        p,
+                        "about-releases",
+                        "Releases",
+                        cx.listener(|_, _, _, _| {
+                            open_external_url("https://github.com/Trinyxt/rustmaker/releases");
+                        }),
+                    ))
+                    .child(primary_btn(
+                        p,
+                        "about-github",
+                        "GitHub",
+                        cx.listener(|_, _, _, _| {
+                            open_external_url("https://github.com/Trinyxt/rustmaker");
+                        }),
+                    )),
+            );
+
+        let credits_card = section_card(p, "Credits")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(28.0))
+                            .h(px(22.0))
+                            .flex_shrink_0()
+                            .child(render_mascot(
+                                p.accent,
+                                self.current_mascot_mood(),
+                                self.mascot_blink,
+                                self.ai_anim_phase,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(p.text_primary))
+                                    .child("Trinyxt"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(p.text_muted))
+                                    .child("Creator, hardware testing, direction, and maintenance"),
+                            ),
+                    ),
+            )
+            .child(div().h(px(1.0)).w_full().bg(rgb(p.border_subtle)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text_secondary))
+                            .child("AI assistance disclosure"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(px(18.0))
+                            .text_color(rgb(p.text_secondary))
+                            .child("AI helped write most of the code, UI scaffolding, and translations for this project. Architecture choices, real-hardware protocol verification, and testing were done by Trinyxt."),
+                    ),
+            )
+            .child(div().h(px(1.0)).w_full().bg(rgb(p.border_subtle)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(rgb(p.text_muted))
+                    .child("Built with Rust, GPUI, hidapi, and serde_json.")
+                    .child("License: MIT (open source, provided as-is without warranty)."),
+            );
+
+        let device_str = if self.connected {
+            format!(
+                "{} · {} (VID:{:04X} PID:{:04X}) · FW {:04X}",
+                self.model.label(),
+                self.kind.label(),
+                self.vid,
+                self.pid,
+                self.fw_version
+            )
+        } else {
+            "No device connected".to_string()
+        };
+
+        let info_card = section_card(p, "Build & updates")
+            .child(about_kv_row(p, "Version", format!("v{version}")))
+            .child(about_kv_row(p, "License", "MIT".to_string()))
+            .child(about_kv_row(p, "Platform", "Windows x64".to_string()))
+            .child(about_kv_row(p, "Repository", "Trinyxt/rustmaker".to_string()))
+            .child(about_kv_row(p, "Active device", device_str))
+            .child(div().h(px(1.0)).w_full().bg(rgb(p.border_subtle)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text_secondary))
+                            .child("Safety by design"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(px(18.0))
+                            .text_color(rgb(p.text_muted))
+                            .child("Config-only fixed-size HID writes. Firmware flashing, macros, and keymatrix remapping are intentionally excluded."),
+                    ),
+            )
+            .child(div().h(px(1.0)).w_full().bg(rgb(p.border_subtle)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text_secondary))
+                            .child("Installer & auto-updater"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(px(18.0))
+                            .text_color(rgb(p.text_muted))
+                            .child("GitHub loader with Start Menu search shortcut and optional launch-at-startup is planned next."),
+                    ),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(hero_card)
+            .child(
+                div()
+                    .flex()
+                    .gap_4()
+                    .items_start()
+                    .child(div().flex_1().min_w_0().child(credits_card))
+                    .child(div().flex_1().min_w_0().child(info_card)),
+            )
+    }
+
     fn render_ai_settings_inline(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
         let key_ok = self.ai_cfg.active_key_present();
         let active_model = self.ai_cfg.active_model().to_string();
 
@@ -4223,15 +5515,19 @@ impl RustmakerApp {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child("Provider"),
+                            .text_color(rgb(p.text_secondary))
+                            .child(self.tr("ai_provider")),
                     )
                     .child(
                         div()
                             .font_family(MONO_FONT)
                             .text_xs()
-                            .text_color(rgb(if key_ok { OK_GREEN } else { ERR_RED }))
-                            .child(if key_ok { "Key loaded" } else { "No API key" }),
+                            .text_color(rgb(if key_ok { p.ok_green } else { p.err_red }))
+                            .child(if key_ok {
+                                self.tr("ai_key_loaded")
+                            } else {
+                                self.tr("ai_no_key")
+                            }),
                     ),
             )
             .child(
@@ -4246,10 +5542,11 @@ impl RustmakerApp {
                             .gap_1()
                             .p_1()
                             .rounded(px(8.0))
-                            .bg(rgb(BG_BASE))
+                            .bg(rgb(p.bg_base))
                             .border_1()
-                            .border_color(rgb(BORDER_SUBTLE))
+                            .border_color(rgb(p.border_subtle))
                             .child(zone_tab(
+                                p,
                                 "ai-claude",
                                 "Claude",
                                 self.ai_cfg.provider == AiProvider::Claude,
@@ -4260,6 +5557,7 @@ impl RustmakerApp {
                                 }),
                             ))
                             .child(zone_tab(
+                                p,
                                 "ai-nexorin",
                                 "Nexorin",
                                 self.ai_cfg.provider == AiProvider::Nexorin,
@@ -4271,11 +5569,12 @@ impl RustmakerApp {
                             )),
                     )
                     .child(chip_btn(
+                        p,
                         "ai-fetch-models",
                         if self.ai_fetching_models {
-                            "Syncing"
+                            self.tr("nav_syncing")
                         } else {
-                            "Refresh"
+                            self.tr("ai_refresh")
                         },
                         false,
                         cx.listener(|app, _, _, cx| app.refresh_ai_models(cx)),
@@ -4294,14 +5593,14 @@ impl RustmakerApp {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_SECONDARY))
-                                    .child("Model"),
+                                    .text_color(rgb(p.text_secondary))
+                                    .child(self.tr("ai_model")),
                             )
                             .child(
                                 div()
                                     .font_family(MONO_FONT)
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(p.text_muted))
                                     .child(format!("{}", self.ai_models.len())),
                             ),
                     )
@@ -4319,15 +5618,15 @@ impl RustmakerApp {
                                     .px_3()
                                     .py_2()
                                     .rounded(px(8.0))
-                                    .bg(rgb(if active { ACCENT_BG } else { BG_CARD }))
+                                    .bg(rgb(if active { p.accent_bg } else { p.bg_card }))
                                     .hover(|s| {
-                                        s.bg(rgb(if active { ACCENT_BG } else { BG_RAISED }))
+                                        s.bg(rgb(if active { p.accent_bg } else { p.bg_raised }))
                                     })
                                     .border_1()
                                     .border_color(rgb(if active {
-                                        ACCENT_BORDER
+                                        p.accent_border
                                     } else {
-                                        BORDER_SUBTLE
+                                        p.border_subtle
                                     }))
                                     .flex()
                                     .items_center()
@@ -4335,9 +5634,9 @@ impl RustmakerApp {
                                     .font_family(MONO_FONT)
                                     .text_xs()
                                     .text_color(rgb(if active {
-                                        TEXT_PRIMARY
+                                        p.text_primary
                                     } else {
-                                        TEXT_SECONDARY
+                                        p.text_secondary
                                     }))
                                     .on_click(cx.listener(move |app, _, _, cx| {
                                         app.ai_cfg.set_active_model(m.clone());
@@ -4345,7 +5644,7 @@ impl RustmakerApp {
                                     }))
                                     .child(model.clone())
                                     .children(if active {
-                                        vec![div().size(px(6.0)).rounded_full().bg(rgb(ACCENT))]
+                                        vec![div().size(px(6.0)).rounded_full().bg(rgb(p.accent))]
                                     } else {
                                         Vec::new()
                                     })
@@ -4356,7 +5655,7 @@ impl RustmakerApp {
                 div()
                     .pt_3()
                     .border_t_1()
-                    .border_color(rgb(BORDER_SUBTLE))
+                    .border_color(rgb(p.border_subtle))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -4366,15 +5665,16 @@ impl RustmakerApp {
                             .items_center()
                             .gap_2()
                             .child(chip_btn(
+                                p,
                                 "ai-cfg",
-                                "Open ai.conf",
+                                self.tr("ai_open_conf"),
                                 false,
                                 cx.listener(|app, _, _, cx| {
                                     match open_config_in_explorer() {
-                                        Ok(p) => {
+                                        Ok(path) => {
                                             app.ai_cfg = load_config();
                                             app.status_is_err = false;
-                                            app.status_line = format!("Opened {}", p.display());
+                                            app.status_line = format!("Opened {}", path.display());
                                         }
                                         Err(e) => {
                                             app.status_is_err = true;
@@ -4385,8 +5685,9 @@ impl RustmakerApp {
                                 }),
                             ))
                             .child(chip_btn(
+                                p,
                                 "ai-reload",
-                                "Reload",
+                                self.tr("ai_reload"),
                                 false,
                                 cx.listener(|app, _, _, cx| {
                                     app.ai_cfg = load_config();
@@ -4398,25 +5699,34 @@ impl RustmakerApp {
                         div()
                             .font_family(MONO_FONT)
                             .text_size(px(11.0))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(p.text_muted))
                             .child(format!("{}", config_path().display())),
                     ),
             )
     }
 
     fn render_ai_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
         let key_ok = self.ai_cfg.active_key_present();
         let active_model = self.ai_cfg.active_model().to_string();
         let is_focused = self.ai_focus.is_focused(window);
         let can_send = !self.ai_busy && !self.ai_input.trim().is_empty();
+        let mood = self.current_mascot_mood();
+        let phase = self.ai_anim_phase;
 
-        // Build input display string with exact cursor position
+        let panel_eased = 1.0 - (1.0 - self.ai_panel_t).powi(3);
+        let panel_w = (384.0 * panel_eased).max(1.0);
+        let msg_eased = 1.0 - (1.0 - self.ai_msg_t).powi(3);
+        let last_idx = self.ai_messages.len().saturating_sub(1);
+
         let input_display = if self.ai_input.is_empty() {
             if is_focused {
                 "|".to_string()
             } else {
-                "Describe a keyboard change".to_string()
+                self.tr("ai_placeholder").to_string()
             }
+        } else if self.ai_select_all {
+            self.ai_input.clone()
         } else if is_focused {
             let byte_idx = self.ai_cursor_byte_index();
             format!(
@@ -4426,6 +5736,12 @@ impl RustmakerApp {
             )
         } else {
             self.ai_input.clone()
+        };
+
+        // Animated 3-dot pulse for thinking indicator
+        let dot_op = |idx: usize| -> f32 {
+            let s = ((phase * 5.2 - idx as f32 * 0.7).sin() * 0.5 + 0.5).clamp(0.25, 1.0);
+            s
         };
 
         div()
@@ -4438,47 +5754,90 @@ impl RustmakerApp {
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .w(px(360.0))
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_scroll_wheel(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .w(px(panel_w))
             .h_full()
             .flex_shrink_0()
-            .bg(rgb(BG_DEEP))
+            .overflow_hidden()
+            .opacity(panel_eased)
+            .bg(rgb(p.bg_deep))
             .border_l_1()
-            .border_color(rgb(BORDER_SUBTLE))
+            .border_color(rgb(p.border_subtle))
             .flex()
             .flex_col()
-            // Panel header
+            // Elevated header with animated Claw'd mascot
             .child(
                 div()
-                    .h(px(48.0))
+                    .h(px(52.0))
                     .px_4()
                     .flex_shrink_0()
+                    .bg(rgb(p.bg_card))
                     .border_b_1()
-                    .border_color(rgb(BORDER_SUBTLE))
+                    .border_color(rgb(p.border_subtle))
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_2p5()
+                            .min_w_0()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .child(if self.ai_settings_open {
-                                        "Settings"
-                                    } else {
-                                        "Assistant"
-                                    }),
+                                    .size(px(28.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(p.accent_bg))
+                                    .border_1()
+                                    .border_color(rgb(p.accent_border))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .w(px(20.0))
+                                            .h(px(15.0))
+                                            .child(render_mascot(
+                                                p.accent,
+                                                mood,
+                                                self.mascot_blink,
+                                                phase,
+                                            )),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(active_model),
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(p.text_primary))
+                                            .child(if self.ai_settings_open {
+                                                self.tr("ai_settings")
+                                            } else {
+                                                self.tr("nav_assistant")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(p.text_muted))
+                                            .child(active_model),
+                                    ),
                             ),
                     )
                     .child(
@@ -4486,13 +5845,17 @@ impl RustmakerApp {
                             .flex()
                             .items_center()
                             .gap_1()
+                            .flex_shrink_0()
                             .children(if !self.ai_messages.is_empty() && !self.ai_settings_open {
                                 vec![chip_btn(
+                                    p,
                                     "ai-clear",
-                                    "Clear",
+                                    self.tr("act_clear"),
                                     false,
                                     cx.listener(|app, _, _, cx| {
                                         app.ai_messages.clear();
+                                        app.mascot_mood = MascotMood::Idle;
+                                        app.mascot_mood_ticks = 0;
                                         cx.notify();
                                     }),
                                 )]
@@ -4500,11 +5863,12 @@ impl RustmakerApp {
                                 Vec::new()
                             })
                             .child(chip_btn(
+                                p,
                                 "ai-settings-btn",
                                 if self.ai_settings_open {
-                                    "Back"
+                                    self.tr("ai_back")
                                 } else {
-                                    "Config"
+                                    self.tr("ai_config")
                                 },
                                 self.ai_settings_open,
                                 cx.listener(|app, _, _, cx| {
@@ -4518,23 +5882,24 @@ impl RustmakerApp {
                                     .cursor_pointer()
                                     .size(px(28.0))
                                     .rounded(px(6.0))
-                                    .bg(rgb(BG_DEEP))
-                                    .hover(|s| s.bg(rgb(BG_RAISED)))
+                                    .bg(rgb(p.bg_card))
+                                    .hover(|s| s.bg(rgb(p.bg_raised)))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .text_sm()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(p.text_muted))
                                     .on_click(cx.listener(|app, _, _, cx| {
                                         app.ai_open = false;
                                         app.ai_settings_open = false;
+                                        app.ai_select_all = false;
+                                        app.ensure_ai_anim(cx);
                                         cx.notify();
                                     }))
                                     .child("×"),
                             ),
                     ),
             )
-            // Body: either inline settings OR chat transcript + composer
             .child(if self.ai_settings_open {
                 self.render_ai_settings_inline(cx).into_any_element()
             } else {
@@ -4554,7 +5919,9 @@ impl RustmakerApp {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|app, _, window, cx| {
+                                    app.ai_select_all = false;
                                     app.ai_focus.focus(window);
+                                    cx.stop_propagation();
                                     cx.notify();
                                 }),
                             )
@@ -4570,25 +5937,52 @@ impl RustmakerApp {
                                             div()
                                                 .w_full()
                                                 .flex_shrink_0()
-                                                .py_6()
+                                                .py_8()
+                                                .px_2()
                                                 .flex()
                                                 .flex_col()
-                                                .gap_2()
+                                                .items_center()
+                                                .gap_3()
                                                 .child(
                                                     div()
-                                                        .text_sm()
-                                                        .text_color(rgb(TEXT_PRIMARY))
-                                                        .child("Keyboard command assistant"),
+                                                        .w(px(76.0))
+                                                        .h(px(58.0))
+                                                        .rounded(px(14.0))
+                                                        .bg(rgb(p.bg_card))
+                                                        .border_1()
+                                                        .border_color(rgb(p.border_subtle))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            div()
+                                                                .w(px(54.0))
+                                                                .h(px(40.0))
+                                                                .child(render_mascot(
+                                                                    p.accent,
+                                                                    mood,
+                                                                    self.mascot_blink,
+                                                                    phase,
+                                                                )),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(p.text_primary))
+                                                        .child(self.tr("ai_empty_title")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
                                                         .text_xs()
                                                         .line_height(px(18.0))
-                                                        .text_color(rgb(TEXT_MUTED))
+                                                        .text_color(rgb(p.text_muted))
                                                         .child(if key_ok {
-                                                            "Ask about current settings or request changes to actuation, Rapid Trigger, lighting, polling, or sleep timers."
+                                                            self.tr("ai_empty_ready")
                                                         } else {
-                                                            "No API key configured. Open Config above to edit ai.conf or switch provider."
+                                                            self.tr("ai_empty_nokey")
                                                         }),
                                                 )
                                                 .into_any_element(),
@@ -4596,193 +5990,329 @@ impl RustmakerApp {
                                     } else {
                                         self.ai_messages
                                             .iter()
-                                            .map(|msg| match msg.role {
-                                                ChatRole::User => div()
-                                                    .w_full()
-                                                    .flex_shrink_0()
-                                                    .p_3()
-                                                    .rounded(px(8.0))
-                                                    .bg(rgb(BG_RAISED))
-                                                    .border_1()
-                                                    .border_color(rgb(BORDER_SUBTLE))
-                                                    .text_xs()
-                                                    .line_height(px(18.0))
-                                                    .text_color(rgb(TEXT_PRIMARY))
-                                                    .child(msg.text.clone())
-                                                    .into_any_element(),
-                                                ChatRole::Assistant => div()
-                                                    .w_full()
-                                                    .flex_shrink_0()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_2()
-                                                    .px_1()
-                                                    .child(
+                                            .enumerate()
+                                            .map(|(mi, msg)| {
+                                                let is_latest = mi == last_idx;
+                                                let enter_op = if is_latest { msg_eased } else { 1.0 };
+                                                let enter_mt = if is_latest {
+                                                    (1.0 - msg_eased) * 6.0
+                                                } else {
+                                                    0.0
+                                                };
+
+                                                match msg.role {
+                                                    ChatRole::User => div()
+                                                        .w_full()
+                                                        .mt(px(enter_mt))
+                                                        .opacity(enter_op)
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .justify_end()
+                                                        .child(
+                                                            div()
+                                                                .max_w(px(300.0))
+                                                                .min_w_0()
+                                                                .px_3()
+                                                                .py_2p5()
+                                                                .rounded(px(10.0))
+                                                                .bg(rgb(p.accent_bg))
+                                                                .border_1()
+                                                                .border_color(rgb(p.accent_border))
+                                                                .text_xs()
+                                                                .line_height(px(18.0))
+                                                                .text_color(rgb(p.text_primary))
+                                                                .child(msg.text.clone()),
+                                                        )
+                                                        .into_any_element(),
+                                                    ChatRole::Assistant => {
+                                                        let avatar_mood = if is_latest {
+                                                            mood
+                                                        } else {
+                                                            MascotMood::Idle
+                                                        };
                                                         div()
                                                             .w_full()
-                                                            .text_xs()
-                                                            .line_height(px(18.0))
-                                                            .text_color(rgb(TEXT_SECONDARY))
-                                                            .child(msg.text.clone()),
-                                                    )
-                                                    .children(if !msg.actions.is_empty() {
-                                                        vec![
-                                                            div()
-                                                                .flex()
-                                                                .flex_col()
-                                                                .gap_1()
-                                                                .pt_1()
-                                                                .children(msg.actions.iter().map(
-                                                                    |act| {
+                                                            .mt(px(enter_mt))
+                                                            .opacity(enter_op)
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_start()
+                                                            .gap_2p5()
+                                                            .child(
+                                                                div()
+                                                                    .mt_1()
+                                                                    .w(px(22.0))
+                                                                    .h(px(17.0))
+                                                                    .flex_shrink_0()
+                                                                    .child(render_mascot(
+                                                                        p.accent,
+                                                                        avatar_mood,
+                                                                        self.mascot_blink,
+                                                                        if is_latest { phase } else { 0.0 },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .p_3()
+                                                                    .rounded(px(10.0))
+                                                                    .bg(rgb(p.bg_card))
+                                                                    .border_1()
+                                                                    .border_color(rgb(
+                                                                        p.border_subtle,
+                                                                    ))
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap_2()
+                                                                    .child(
                                                                         div()
-                                                                            .flex()
-                                                                            .items_center()
-                                                                            .gap_2()
-                                                                            .px_2()
-                                                                            .py_1()
-                                                                            .rounded(px(6.0))
-                                                                            .bg(rgb(BG_CARD))
-                                                                            .border_1()
-                                                                            .border_color(rgb(
-                                                                                BORDER_SUBTLE,
+                                                                            .w_full()
+                                                                            .min_w_0()
+                                                                            .text_xs()
+                                                                            .line_height(px(18.0))
+                                                                            .text_color(rgb(
+                                                                                p.text_primary,
                                                                             ))
-                                                                            .child(
-                                                                                div()
-                                                                                    .size(px(5.0))
-                                                                                    .rounded_full()
-                                                                                    .bg(rgb(
-                                                                                        OK_GREEN,
-                                                                                    )),
-                                                                            )
-                                                                            .child(
-                                                                                div()
-                                                                                    .font_family(
-                                                                                        MONO_FONT,
-                                                                                    )
-                                                                                    .text_size(px(
-                                                                                        11.0,
-                                                                                    ))
-                                                                                    .text_color(
-                                                                                        rgb(
-                                                                                            TEXT_SECONDARY,
-                                                                                        ),
-                                                                                    )
-                                                                                    .child(
-                                                                                        act.clone(),
-                                                                                    ),
-                                                                            )
-                                                                    },
-                                                                )),
-                                                        ]
-                                                    } else {
-                                                        Vec::new()
-                                                    })
-                                                    .into_any_element(),
+                                                                            .child(msg.text.clone()),
+                                                                    )
+                                                                    .children(if !msg.actions.is_empty() {
+                                                                        vec![
+                                                                            div()
+                                                                                .flex()
+                                                                                .flex_col()
+                                                                                .gap_1()
+                                                                                .pt_1()
+                                                                                .border_t_1()
+                                                                                .border_color(rgb(
+                                                                                    p.border_subtle,
+                                                                                ))
+                                                                                .children(
+                                                                                    msg.actions
+                                                                                        .iter()
+                                                                                        .map(|act| {
+                                                                                            div()
+                                                                                                .flex()
+                                                                                                .items_center()
+                                                                                                .gap_2()
+                                                                                                .px_2()
+                                                                                                .py_1()
+                                                                                                .rounded(px(6.0))
+                                                                                                .bg(rgb(p.bg_deep))
+                                                                                                .child(
+                                                                                                    div()
+                                                                                                        .size(px(5.0))
+                                                                                                        .rounded_full()
+                                                                                                        .flex_shrink_0()
+                                                                                                        .bg(rgb(p.ok_green)),
+                                                                                                )
+                                                                                                .child(
+                                                                                                    div()
+                                                                                                        .flex_1()
+                                                                                                        .min_w_0()
+                                                                                                        .font_family(MONO_FONT)
+                                                                                                        .text_size(px(11.0))
+                                                                                                        .text_color(rgb(p.text_secondary))
+                                                                                                        .child(act.clone()),
+                                                                                                )
+                                                                                        }),
+                                                                                ),
+                                                                        ]
+                                                                    } else {
+                                                                        Vec::new()
+                                                                    }),
+                                                            )
+                                                            .into_any_element()
+                                                    }
+                                                }
                                             })
                                             .collect()
                                     })
                                     .children(if self.ai_busy {
                                         vec![
                                             div()
+                                                .w_full()
                                                 .flex_shrink_0()
-                                                .px_1()
-                                                .text_xs()
-                                                .text_color(rgb(TEXT_MUTED))
-                                                .child("Working..."),
+                                                .flex()
+                                                .items_center()
+                                                .gap_2p5()
+                                                .child(
+                                                    div()
+                                                        .w(px(24.0))
+                                                        .h(px(19.0))
+                                                        .flex_shrink_0()
+                                                        .child(render_mascot(
+                                                            p.accent,
+                                                            MascotMood::Thinking,
+                                                            false,
+                                                            phase,
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_3()
+                                                        .py_2()
+                                                        .rounded(px(10.0))
+                                                        .bg(rgb(p.bg_card))
+                                                        .border_1()
+                                                        .border_color(rgb(p.border_subtle))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(rgb(p.text_muted))
+                                                                .child(self.tr("ai_working")),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .children((0..3).map(|di| {
+                                                                    div()
+                                                                        .size(px(4.0))
+                                                                        .rounded_full()
+                                                                        .bg(rgb(p.accent))
+                                                                        .opacity(dot_op(di))
+                                                                })),
+                                                        ),
+                                                ),
                                         ]
                                     } else {
                                         Vec::new()
                                     }),
                             ),
                     )
-                    // Composer
+                    // Composer with Ctrl+A highlight
                     .child(
                         div()
                             .p_4()
                             .flex_shrink_0()
+                            .bg(rgb(p.bg_card))
                             .border_t_1()
-                            .border_color(rgb(BORDER_SUBTLE))
+                            .border_color(rgb(p.border_subtle))
                             .flex()
-                            .items_end()
+                            .flex_col()
                             .gap_2()
                             .child(
                                 div()
-                                    .id("ai-input-box")
-                                    .cursor_text()
-                                    .flex_1()
+                                    .w_full()
                                     .min_w_0()
-                                    .min_h(px(36.0))
-                                    .max_h(px(96.0))
-                                    .overflow_y_scroll()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(8.0))
-                                    .bg(rgb(BG_CARD))
-                                    .border_1()
-                                    .border_color(rgb(if is_focused {
-                                        ACCENT_BORDER
-                                    } else {
-                                        BORDER_STRONG
-                                    }))
                                     .flex()
-                                    .items_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|app, _, window, cx| {
-                                            app.ai_focus.focus(window);
-                                            cx.notify();
-                                        }),
+                                    .items_end()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("ai-input-box")
+                                            .cursor_text()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .min_h(px(38.0))
+                                            .max_h(px(110.0))
+                                            .overflow_y_scroll()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(px(8.0))
+                                            .bg(rgb(p.bg_deep))
+                                            .border_1()
+                                            .border_color(rgb(if is_focused {
+                                                p.accent_border
+                                            } else {
+                                                p.border_strong
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|app, _, window, cx| {
+                                                    app.ai_select_all = false;
+                                                    app.ai_focus.focus(window);
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .when(
+                                                        self.ai_select_all
+                                                            && !self.ai_input.is_empty(),
+                                                        |d| {
+                                                            d.px_1()
+                                                                .rounded(px(4.0))
+                                                                .bg(rgb(p.accent_bg))
+                                                        },
+                                                    )
+                                                    .text_xs()
+                                                    .line_height(px(18.0))
+                                                    .text_color(rgb(if self.ai_input.is_empty() {
+                                                        p.text_muted
+                                                    } else {
+                                                        p.text_primary
+                                                    }))
+                                                    .child(input_display),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .text_xs()
-                                            .line_height(px(18.0))
-                                            .text_color(rgb(if self.ai_input.is_empty() {
-                                                TEXT_MUTED
+                                            .id("ai-send-btn")
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .px_3p5()
+                                            .h(px(38.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgb(if can_send {
+                                                p.primary_bg
                                             } else {
-                                                TEXT_PRIMARY
+                                                p.bg_raised
                                             }))
-                                            .child(input_display),
+                                            .hover(|s| {
+                                                s.bg(rgb(if can_send {
+                                                    p.primary_hover
+                                                } else {
+                                                    p.bg_raised
+                                                }))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(if can_send {
+                                                p.primary_text
+                                            } else {
+                                                p.text_muted
+                                            }))
+                                            .on_click(cx.listener(|app, _, window, cx| {
+                                                app.ai_focus.focus(window);
+                                                app.ai_select_all = false;
+                                                let msg = app.ai_input.trim().to_string();
+                                                if !msg.is_empty() && !app.ai_busy {
+                                                    app.ai_input.clear();
+                                                    app.ai_cursor = 0;
+                                                    app.send_ai_message(msg, cx);
+                                                }
+                                            }))
+                                            .child(if self.ai_busy {
+                                                "..."
+                                            } else {
+                                                self.tr("ai_send")
+                                            }),
                                     ),
                             )
                             .child(
                                 div()
-                                    .id("ai-send-btn")
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .px_3()
-                                    .h(px(36.0))
-                                    .rounded(px(8.0))
-                                    .bg(rgb(if can_send { PRIMARY_BG } else { BG_RAISED }))
-                                    .hover(|s| {
-                                        s.bg(rgb(if can_send {
-                                            PRIMARY_HOVER
-                                        } else {
-                                            BG_RAISED
-                                        }))
-                                    })
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(if can_send {
-                                        PRIMARY_TEXT
-                                    } else {
-                                        TEXT_MUTED
-                                    }))
-                                    .on_click(cx.listener(|app, _, window, cx| {
-                                        app.ai_focus.focus(window);
-                                        let msg = app.ai_input.trim().to_string();
-                                        if !msg.is_empty() && !app.ai_busy {
-                                            app.ai_input.clear();
-                                            app.ai_cursor = 0;
-                                            app.send_ai_message(msg, cx);
-                                        }
-                                    }))
-                                    .child(if self.ai_busy { "..." } else { "Send" }),
+                                    .justify_between()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(p.text_muted))
+                                    .child("Enter send · Ctrl+A select · Esc close")
+                                    .child(if self.ai_select_all { "ALL" } else { "" }),
                             ),
                     )
                     .into_any_element()
@@ -4792,20 +6322,37 @@ impl RustmakerApp {
 
 impl Render for RustmakerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
         let content = match self.tab {
             Tab::Actuation => self.render_actuation(cx).into_any_element(),
             Tab::Lighting => self.render_lighting(cx).into_any_element(),
             Tab::Performance => self.render_performance(cx).into_any_element(),
             Tab::Profiles => self.render_profiles(cx).into_any_element(),
+            Tab::About => self.render_about(cx).into_any_element(),
         };
 
+        let tab_eased = 1.0 - (1.0 - self.tab_t).powi(3);
+        let tab_rise = (1.0 - tab_eased) * 10.0;
+
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(BG_BASE))
-            .text_color(rgb(TEXT_PRIMARY))
-            // Root-level drag reset fixes stuck sliders and stuck key selection
+            .font_family(UI_FONT)
+            .text_size(px(14.0))
+            .bg(rgb(p.bg_base))
+            .text_color(rgb(p.text_primary))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    if app.appearance_open {
+                        app.appearance_open = false;
+                        app.ensure_ui_anim(cx);
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|app, _, _, cx| {
@@ -4833,7 +6380,6 @@ impl Render for RustmakerApp {
                     .min_h_0()
                     .flex()
                     .flex_row()
-                    // Main workspace column
                     .child(
                         div()
                             .flex_1()
@@ -4847,29 +6393,45 @@ impl Render for RustmakerApp {
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_y_scroll()
-                                    .px_6()
+                                    .px_7()
                                     .py_6()
                                     .child(
                                         div()
                                             .w_full()
-                                            .max_w(px(1200.0))
+                                            .max_w(px(1240.0))
                                             .mx_auto()
+                                            .mt(px(tab_rise))
+                                            .opacity(tab_eased)
                                             .child(content),
                                     ),
                             )
                             .children(if self.tab == Tab::Actuation {
-                                vec![self.render_actuation_bar(cx).into_any_element()]
+                                vec![
+                                    div()
+                                        .opacity(tab_eased)
+                                        .child(self.render_actuation_bar(cx))
+                                        .into_any_element(),
+                                ]
                             } else {
                                 Vec::new()
                             }),
                     )
-                    // Docked Assistant panel (zero click-through, never obscures content)
-                    .children(if self.ai_open {
+                    .children(if self.ai_open || self.ai_panel_t > 0.02 {
                         vec![self.render_ai_panel(window, cx).into_any_element()]
                     } else {
                         Vec::new()
                     }),
             )
+            .children(if self.appearance_open || self.appearance_t > 0.02 {
+                vec![self.render_appearance_popover(cx).into_any_element()]
+            } else {
+                Vec::new()
+            })
+            .children(if !self.startup_done {
+                vec![self.render_startup_overlay(cx).into_any_element()]
+            } else {
+                Vec::new()
+            })
     }
 }
 
@@ -4902,17 +6464,50 @@ fn led_preset(mode: u8, speed: u8, brightness: u8, r: u8, g: u8, b: u8) -> LedPa
     }
 }
 
-fn labeled_row(label: &'static str, control: impl IntoElement) -> impl IntoElement {
+fn about_kv_row(p: UiPalette, label: &'static str, value: String) -> impl IntoElement {
     div()
         .flex()
         .items_center()
         .justify_between()
         .gap_4()
-        .child(div().text_sm().text_color(rgb(TEXT_PRIMARY)).child(label))
+        .child(div().text_xs().text_color(rgb(p.text_muted)).child(label))
+        .child(
+            div()
+                .font_family(MONO_FONT)
+                .text_xs()
+                .text_color(rgb(p.text_primary))
+                .child(value),
+        )
+}
+
+fn open_external_url(url: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn labeled_row(p: UiPalette, label: &'static str, control: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(div().text_sm().text_color(rgb(p.text_primary)).child(label))
         .child(control)
 }
 
 fn zone_tab(
+    p: UiPalette,
     id: &'static str,
     label: &'static str,
     active: bool,
@@ -4924,35 +6519,36 @@ fn zone_tab(
         .h(px(28.0))
         .px_3()
         .rounded(px(6.0))
-        .bg(rgb(if active { BG_RAISED } else { BG_DEEP }))
+        .bg(rgb(if active { p.bg_raised } else { p.bg_deep }))
         .flex()
         .items_center()
         .text_xs()
-        .text_color(rgb(if active { TEXT_PRIMARY } else { TEXT_MUTED }))
+        .text_color(rgb(if active { p.text_primary } else { p.text_muted }))
         .on_click(on_click)
         .child(label)
 }
 
-fn section_card(title: &'static str) -> gpui::Div {
+fn section_card(p: UiPalette, title: &'static str) -> gpui::Div {
     div()
         .flex()
         .flex_col()
         .gap_4()
         .p_5()
         .rounded(px(12.0))
-        .bg(rgb(BG_CARD))
+        .bg(rgb(p.bg_card))
         .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .border_color(rgb(p.border_subtle))
         .child(
             div()
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(TEXT_PRIMARY))
+                .text_color(rgb(p.text_primary))
                 .child(title),
         )
 }
 
 fn primary_btn(
+    p: UiPalette,
     id: &'static str,
     label: &'static str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
@@ -4963,19 +6559,20 @@ fn primary_btn(
         .h(px(32.0))
         .px_4()
         .rounded(px(8.0))
-        .bg(rgb(PRIMARY_BG))
-        .hover(|s| s.bg(rgb(PRIMARY_HOVER)))
+        .bg(rgb(p.primary_bg))
+        .hover(|s| s.bg(rgb(p.primary_hover)))
         .flex()
         .items_center()
         .justify_center()
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(PRIMARY_TEXT))
+        .text_color(rgb(p.primary_text))
         .on_click(on_click)
         .child(label)
 }
 
 fn secondary_btn(
+    p: UiPalette,
     id: &'static str,
     label: &'static str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
@@ -4986,20 +6583,21 @@ fn secondary_btn(
         .h(px(32.0))
         .px_3()
         .rounded(px(8.0))
-        .bg(rgb(BG_RAISED))
-        .hover(|s| s.bg(rgb(BG_RAISED_HOVER)))
+        .bg(rgb(p.bg_raised))
+        .hover(|s| s.bg(rgb(p.bg_raised_hover)))
         .border_1()
-        .border_color(rgb(BORDER_STRONG))
+        .border_color(rgb(p.border_strong))
         .flex()
         .items_center()
         .justify_center()
         .text_xs()
-        .text_color(rgb(TEXT_PRIMARY))
+        .text_color(rgb(p.text_primary))
         .on_click(on_click)
         .child(label)
 }
 
 fn chip_btn(
+    p: UiPalette,
     id: impl Into<gpui::ElementId>,
     label: &'static str,
     active: bool,
@@ -5011,30 +6609,35 @@ fn chip_btn(
         .h(px(28.0))
         .px_2p5()
         .rounded(px(6.0))
-        .bg(rgb(if active { ACCENT_BG } else { BG_RAISED }))
+        .bg(rgb(if active { p.accent_bg } else { p.bg_raised }))
         .hover(|s| {
             s.bg(rgb(if active {
-                ACCENT_BG
+                p.accent_bg
             } else {
-                BG_RAISED_HOVER
+                p.bg_raised_hover
             }))
         })
         .border_1()
         .border_color(rgb(if active {
-            ACCENT_BORDER
+            p.accent_border
         } else {
-            BORDER_SUBTLE
+            p.border_subtle
         }))
         .flex()
         .items_center()
         .justify_center()
         .text_xs()
-        .text_color(rgb(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }))
+        .text_color(rgb(if active {
+            p.text_primary
+        } else {
+            p.text_secondary
+        }))
         .on_click(on_click)
         .child(label)
 }
 
 fn pill_toggle_only(
+    p: UiPalette,
     enabled: bool,
     id: &'static str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
@@ -5046,20 +6649,21 @@ fn pill_toggle_only(
         .h(px(20.0))
         .p(px(2.0))
         .rounded_full()
-        .bg(rgb(if enabled { ACCENT } else { BG_TRACK }))
+        .bg(rgb(if enabled { p.accent } else { p.bg_track }))
         .flex()
         .items_center()
         .justify_end()
         .when(!enabled, |this| this.justify_start())
         .on_click(on_click)
         .child(div().size(px(16.0)).rounded_full().bg(rgb(if enabled {
-            PRIMARY_TEXT
+            p.primary_text
         } else {
-            TEXT_PRIMARY
+            p.text_primary
         })))
 }
 
 fn pill_toggle_row(
+    p: UiPalette,
     label: &'static str,
     desc: &'static str,
     enabled: bool,
@@ -5076,20 +6680,21 @@ fn pill_toggle_row(
                 .flex()
                 .flex_col()
                 .gap_0p5()
-                .child(div().text_sm().text_color(rgb(TEXT_PRIMARY)).child(label))
-                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(desc)),
+                .child(div().text_sm().text_color(rgb(p.text_primary)).child(label))
+                .child(div().text_xs().text_color(rgb(p.text_muted)).child(desc)),
         )
-        .child(pill_toggle_only(enabled, id, on_click))
+        .child(pill_toggle_only(p, enabled, id, on_click))
 }
 
 fn rgb_slider_row(
+    p: UiPalette,
     label: &'static str,
     value: u8,
     bar_color: u32,
     drag_kind: DragSlider,
     id_prefix: &'static str,
     cx: &mut Context<RustmakerApp>,
-    setter: fn(&mut RustmakerApp, u8),
+    setter: fn(&mut RustmakerApp, u8, &mut Context<RustmakerApp>),
 ) -> impl IntoElement {
     let ratio = (value as f32 / 255.0).clamp(0.0, 1.0);
 
@@ -5099,10 +6704,10 @@ fn rgb_slider_row(
         .gap_3()
         .child(
             div()
-                .w(px(44.0))
+                .w(px(56.0))
                 .flex_shrink_0()
                 .text_xs()
-                .text_color(rgb(TEXT_SECONDARY))
+                .text_color(rgb(p.text_secondary))
                 .child(label),
         )
         .child(
@@ -5118,7 +6723,7 @@ fn rgb_slider_row(
                         .w_full()
                         .h(px(4.0))
                         .rounded(px(2.0))
-                        .bg(rgb(BG_TRACK))
+                        .bg(rgb(p.bg_track))
                         .overflow_hidden()
                         .child(div().h_full().w(relative(ratio)).bg(rgb(bar_color))),
                 )
@@ -5137,14 +6742,12 @@ fn rgb_slider_row(
                                     MouseButton::Left,
                                     cx.listener(move |app, _, _, cx| {
                                         app.dragging_slider = drag_kind;
-                                        setter(app, v as u8);
-                                        cx.notify();
+                                        setter(app, v as u8, cx);
                                     }),
                                 )
                                 .on_mouse_move(cx.listener(move |app, _, _, cx| {
                                     if app.dragging_slider == drag_kind {
-                                        setter(app, v as u8);
-                                        cx.notify();
+                                        setter(app, v as u8, cx);
                                     }
                                 }))
                         })),
@@ -5158,12 +6761,13 @@ fn rgb_slider_row(
                 .justify_end()
                 .font_family(MONO_FONT)
                 .text_xs()
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(p.text_muted))
                 .child(format!("{value}")),
         )
 }
 
 fn h_slider_row(
+    p: UiPalette,
     label: &'static str,
     value_cmm: u16,
     min_cmm: u16,
@@ -5183,17 +6787,17 @@ fn h_slider_row(
         .gap_4()
         .child(
             div()
-                .w(px(124.0))
+                .w(px(148.0))
                 .flex_shrink_0()
                 .text_sm()
-                .text_color(rgb(TEXT_PRIMARY))
+                .text_color(rgb(p.text_primary))
                 .child(label),
         )
         .child(
             div()
                 .relative()
                 .flex_1()
-                .min_w(px(120.0))
+                .min_w(px(100.0))
                 .h(px(24.0))
                 .flex()
                 .items_center()
@@ -5202,9 +6806,9 @@ fn h_slider_row(
                         .w_full()
                         .h(px(4.0))
                         .rounded(px(2.0))
-                        .bg(rgb(BG_TRACK))
+                        .bg(rgb(p.bg_track))
                         .overflow_hidden()
-                        .child(div().h_full().w(relative(ratio)).bg(rgb(ACCENT))),
+                        .child(div().h_full().w(relative(ratio)).bg(rgb(p.accent))),
                 )
                 .child(
                     div()
@@ -5242,12 +6846,17 @@ fn h_slider_row(
                 .justify_end()
                 .font_family(MONO_FONT)
                 .text_xs()
-                .text_color(rgb(TEXT_SECONDARY))
+                .text_color(rgb(p.text_secondary))
                 .child(format!("{:.2} mm", value_cmm as f32 / 100.0)),
         )
 }
 
-fn hue_slider_row(hue_deg: f32, cx: &mut Context<RustmakerApp>) -> impl IntoElement {
+fn hue_slider_row(
+    p: UiPalette,
+    label: &'static str,
+    hue_deg: f32,
+    cx: &mut Context<RustmakerApp>,
+) -> impl IntoElement {
     let stops: usize = 24;
     let active_idx = ((hue_deg / 360.0) * stops as f32).floor() as usize % stops;
     div()
@@ -5259,12 +6868,12 @@ fn hue_slider_row(hue_deg: f32, cx: &mut Context<RustmakerApp>) -> impl IntoElem
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("Hue"))
+                .child(div().text_xs().text_color(rgb(p.text_muted)).child(label))
                 .child(
                     div()
                         .font_family(MONO_FONT)
                         .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(p.text_muted))
                         .child(format!("{:.0}°", hue_deg)),
                 ),
         )
@@ -5275,7 +6884,7 @@ fn hue_slider_row(hue_deg: f32, cx: &mut Context<RustmakerApp>) -> impl IntoElem
                 .rounded(px(4.0))
                 .overflow_hidden()
                 .border_1()
-                .border_color(rgb(BORDER_SUBTLE))
+                .border_color(rgb(p.border_subtle))
                 .flex()
                 .children((0..stops).map(|i| {
                     let h = (i as f32 / stops as f32) * 360.0;
@@ -5298,7 +6907,7 @@ fn hue_slider_row(hue_deg: f32, cx: &mut Context<RustmakerApp>) -> impl IntoElem
                                 t.g = g;
                                 t.b = b;
                                 t.options = (t.options & 0xF0) | 0x07;
-                                cx.notify();
+                                app.sync_active_led(cx);
                             }),
                         )
                         .on_mouse_move(cx.listener(move |app, _, _, cx| {
@@ -5308,7 +6917,7 @@ fn hue_slider_row(hue_deg: f32, cx: &mut Context<RustmakerApp>) -> impl IntoElem
                                 t.g = g;
                                 t.b = b;
                                 t.options = (t.options & 0xF0) | 0x07;
-                                cx.notify();
+                                app.sync_active_led(cx);
                             }
                         }))
                 })),
@@ -5316,14 +6925,16 @@ fn hue_slider_row(hue_deg: f32, cx: &mut Context<RustmakerApp>) -> impl IntoElem
 }
 
 fn labeled_seg_u8(
+    p: UiPalette,
     id_prefix: &'static str,
-    items: &'static [(u8, &'static str)],
+    items: &[(u8, &'static str)],
     current: u8,
     cx: &mut Context<RustmakerApp>,
     setter: fn(&mut RustmakerApp, u8),
 ) -> impl IntoElement {
     div().flex().gap_1().children(items.iter().copied().map(|(v, label)| {
         chip_btn(
+            p,
             (id_prefix, v as usize),
             label,
             current == v,
@@ -5335,7 +6946,29 @@ fn labeled_seg_u8(
     }))
 }
 
+fn labeled_seg_u8_cx(
+    p: UiPalette,
+    id_prefix: &'static str,
+    items: &[(u8, &'static str)],
+    current: u8,
+    cx: &mut Context<RustmakerApp>,
+    setter: fn(&mut RustmakerApp, u8, &mut Context<RustmakerApp>),
+) -> impl IntoElement {
+    div().flex().gap_1().children(items.iter().copied().map(|(v, label)| {
+        chip_btn(
+            p,
+            (id_prefix, v as usize),
+            label,
+            current == v,
+            cx.listener(move |app, _, _, cx| {
+                setter(app, v, cx);
+            }),
+        )
+    }))
+}
+
 fn segmented_u8(
+    p: UiPalette,
     id_prefix: &'static str,
     range: std::ops::RangeInclusive<u8>,
     current: u8,
@@ -5350,26 +6983,30 @@ fn segmented_u8(
             .w(px(32.0))
             .h(px(28.0))
             .rounded(px(6.0))
-            .bg(rgb(if active { ACCENT_BG } else { BG_RAISED }))
+            .bg(rgb(if active { p.accent_bg } else { p.bg_raised }))
             .hover(|s| {
                 s.bg(rgb(if active {
-                    ACCENT_BG
+                    p.accent_bg
                 } else {
-                    BG_RAISED_HOVER
+                    p.bg_raised_hover
                 }))
             })
             .border_1()
             .border_color(rgb(if active {
-                ACCENT_BORDER
+                p.accent_border
             } else {
-                BORDER_SUBTLE
+                p.border_subtle
             }))
             .flex()
             .items_center()
             .justify_center()
             .font_family(MONO_FONT)
             .text_xs()
-            .text_color(rgb(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }))
+            .text_color(rgb(if active {
+                p.text_primary
+            } else {
+                p.text_secondary
+            }))
             .on_click(cx.listener(move |app, _, _, cx| {
                 setter(app, v);
                 cx.notify();
@@ -5379,7 +7016,9 @@ fn segmented_u8(
 }
 
 fn sleep_quick_row(
+    p: UiPalette,
     prefix: &'static str,
+    off_label: &'static str,
     current: u8,
     cx: &mut Context<RustmakerApp>,
     setter: fn(&mut RustmakerApp, u8),
@@ -5390,36 +7029,40 @@ fn sleep_quick_row(
         .children([5u8, 10, 30, 0].into_iter().map(|m| {
             let active = current == m;
             let label = if m == 0 {
-                "Off".to_string()
+                off_label.to_string()
             } else {
                 format!("{m}m")
             };
             div()
                 .id((prefix, m as usize))
                 .cursor_pointer()
-                .w(px(44.0))
+                .px_2p5()
                 .h(px(28.0))
                 .rounded(px(6.0))
-                .bg(rgb(if active { ACCENT_BG } else { BG_RAISED }))
+                .bg(rgb(if active { p.accent_bg } else { p.bg_raised }))
                 .hover(|s| {
                     s.bg(rgb(if active {
-                        ACCENT_BG
+                        p.accent_bg
                     } else {
-                        BG_RAISED_HOVER
+                        p.bg_raised_hover
                     }))
                 })
                 .border_1()
                 .border_color(rgb(if active {
-                    ACCENT_BORDER
+                    p.accent_border
                 } else {
-                    BORDER_SUBTLE
+                    p.border_subtle
                 }))
                 .flex()
                 .items_center()
                 .justify_center()
                 .font_family(MONO_FONT)
                 .text_xs()
-                .text_color(rgb(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }))
+                .text_color(rgb(if active {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                }))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     setter(app, m);
                     cx.notify();
@@ -5609,7 +7252,7 @@ fn sample_led_rgb(
     if p.mode == 0 || p.brightness == 0 {
         return 0x161618;
     }
-    let bright = (p.brightness.min(4) as f32 / 4.0).clamp(0.18, 1.0);
+    let bright = (p.brightness.min(4) as f32 / 4.0).clamp(0.22, 1.0);
     let speed_mul = 0.45 + p.speed.min(4) as f32 * 0.45;
     let tt = t * speed_mul;
     let dir_coord = match p.direction() {
@@ -5748,7 +7391,7 @@ fn sample_led_rgb(
 
 pub fn run() {
     Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.0), px(840.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1320.0), px(860.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
